@@ -1,0 +1,81 @@
+{
+  "name": "remix-cache",
+  "version": "0.3.0",
+  "description": "Request memoization, tiered data and HTTP caching for Fetch servers, Remix 3 and Cloudflare Workers.",
+  "repository": "github:viztor/remix-cache",
+  "files": [
+    "dist",
+    "src",
+    "docs",
+    "examples",
+    "CHANGELOG.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./alchemy": "./src/alchemy.ts",
+    "./build": "./src/build.ts",
+    "./cf": "./src/cf.ts",
+    "./client": "./src/client.ts",
+    "./cloudflare": "./src/cloudflare.ts",
+    "./cloudflare/config": "./src/cloudflare-config.ts",
+    "./data": "./src/data-cache.ts",
+    "./fetch": "./src/fetch-cache.ts",
+    "./i18n": "./src/i18n.ts",
+    "./navigation": "./src/navigation.ts",
+    "./prerender": "./src/prerender-entry.ts",
+    "./testing": "./src/testing.ts",
+    "./vite": "./src/vite.ts"
+  },
+  "publishConfig": {
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": "./dist/index.js",
+      "./alchemy": "./dist/alchemy.js",
+      "./build": "./dist/build.js",
+      "./cf": "./dist/cf.js",
+      "./client": "./dist/client.js",
+      "./cloudflare": "./dist/cloudflare.js",
+      "./cloudflare/config": "./dist/cloudflare-config.js",
+      "./data": "./dist/data-cache.js",
+      "./fetch": "./dist/fetch-cache.js",
+      "./i18n": "./dist/i18n.js",
+      "./navigation": "./dist/navigation.js",
+      "./prerender": "./dist/prerender-entry.js",
+      "./testing": "./dist/testing.js",
+      "./vite": "./dist/vite.js"
+    }
+  },
+  "scripts": {
+    "build": "vp pack",
+    "prepack": "pnpm run build",
+    "test": "vp test run",
+    "test:package": "vp test run test/package.test.ts",
+    "check": "vp check",
+    "typecheck": "vp lint --type-check",
+    "docs:build": "node scripts/build-docs.mjs && vp fmt docs/API_REFERENCE.md",
+    "docs:check": "node scripts/build-docs.mjs --check",
+    "lint": "vp lint",
+    "format": "vp fmt",
+    "format:check": "vp fmt --check"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "remix": "3.4.0",
+    "typescript": "^7.1.2",
+    "vite-plus": "^1.12.0"
+  },
+  "peerDependencies": {
+    "remix": ">=3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "remix": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "packageManager": "pnpm@12.31.0"
+}

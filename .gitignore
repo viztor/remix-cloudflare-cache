@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.tgz
+*.tsbuildinfo
+.DS_Store
+.env*
+.dev.vars*
+.wrangler/
+.cloudflare/
+.vite/
+*.log
