@@ -1,5 +1,5 @@
 /**
- * `remix-cache/prerender` — Build-time Tier 1 Static HTML & Cloudflare
+ * `remix-cloudflare-cache/prerender` — Build-time Tier 1 Static HTML & Cloudflare
  * `public/_headers` generator.
  */
 

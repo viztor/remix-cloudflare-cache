@@ -1,5 +1,5 @@
 /**
- * `remix-cache/cf` — Path 2 deploy & local-dev adapter for Cloudflare's `cf` CLI
+ * `remix-cloudflare-cache/cf` — Path 2 deploy & local-dev adapter for Cloudflare's `cf` CLI
  * (`@cloudflare/config` / `cloudflare.config.ts`).
  *
  * Works both for:
@@ -74,7 +74,7 @@ function mergeRunWorkerFirst(
 }
 
 /**
- * Enhance a `cf/config` `worker` definition with `remix-cache` Workers Cache
+ * Enhance a `cf/config` `worker` definition with `remix-cloudflare-cache` Workers Cache
  * exports (`PageCache`, `ApiCache`), Static Assets `runWorkerFirst` shielding,
  * and `nodejs_compat`.
  *
@@ -198,7 +198,7 @@ export function withCfRemixCache<TWorker extends CfWorkerConfigLike>(
  *
  * ```ts
  * import { bindings, defineConfig } from "cf/config";
- * import { defineCfRemixCacheConfig } from "remix-cache/cf";
+ * import { defineCfRemixCacheConfig } from "remix-cloudflare-cache/cf";
  * import * as entrypoint from "./worker.ts" with { type: "cf-worker" };
  *
  * export default defineCfRemixCacheConfig(defineConfig, ({ isPreview, mode }) => ({

@@ -1,8 +1,27 @@
 {
-  "name": "remix-cache",
-  "version": "0.3.0",
-  "description": "Request memoization, tiered data and HTTP caching for Fetch servers, Remix 3 and Cloudflare Workers.",
-  "repository": "github:viztor/remix-cache",
+  "name": "remix-cloudflare-cache",
+  "version": "0.4.0",
+  "description": "Cache Remix 3 responses, data loaders and fetch requests on Cloudflare Workers with the Cache API, R2 and tag invalidation.",
+  "keywords": [
+    "cache",
+    "cache-api",
+    "cloudflare",
+    "cloudflare-r2",
+    "cloudflare-workers",
+    "fetch",
+    "memoization",
+    "remix",
+    "remix-3",
+    "stale-while-revalidate"
+  ],
+  "homepage": "https://github.com/viztor/remix-cache#readme",
+  "bugs": {
+    "url": "https://github.com/viztor/remix-cache/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/viztor/remix-cache.git"
+  },
   "files": [
     "dist",
     "src",
@@ -29,6 +48,7 @@
     "./vite": "./src/vite.ts"
   },
   "publishConfig": {
+    "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
     "exports": {
       ".": "./dist/index.js",
@@ -45,7 +65,8 @@
       "./prerender": "./dist/prerender-entry.js",
       "./testing": "./dist/testing.js",
       "./vite": "./dist/vite.js"
-    }
+    },
+    "access": "public"
   },
   "scripts": {
     "build": "vp pack",

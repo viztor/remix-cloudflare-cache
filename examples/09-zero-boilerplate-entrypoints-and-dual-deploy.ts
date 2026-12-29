@@ -11,18 +11,18 @@
  * ```
  */
 
-import { jsonResponse, revalidateTag } from "remix-cache";
-import { verifyWorkerModuleExports } from "remix-cache/build";
-import { defineCfRemixCacheConfig } from "remix-cache/cf";
+import { jsonResponse, revalidateTag } from "remix-cloudflare-cache";
+import { verifyWorkerModuleExports } from "remix-cloudflare-cache/build";
+import { defineCfRemixCacheConfig } from "remix-cloudflare-cache/cf";
 import {
   createCloudflareRemixApp,
   type WorkerEntrypointConstructorLike,
-} from "remix-cache/cloudflare";
-import type { R2BucketLike } from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
+import type { R2BucketLike } from "remix-cloudflare-cache/cloudflare";
 import {
   createWranglerCacheConfig,
   type CloudflareCacheConfigInput,
-} from "remix-cache/cloudflare/config";
+} from "remix-cloudflare-cache/cloudflare/config";
 
 /** 1. Single shared cache topology imported by Alchemy, `cf-cli`, and `worker.ts`. */
 export const EXAMPLE_CACHE_CONFIG = {

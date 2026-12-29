@@ -1,5 +1,5 @@
 /**
- * Optional lightweight route i18n helper for Remix 3 + `remix-cache`.
+ * Optional lightweight route i18n helper for Remix 3 + `remix-cloudflare-cache`.
  *
  * Designed to pair with any message/translation compiler (such as Paraglide JS
  * `@inlang/paraglide-js` or `i18next`) while staying 100% optional for

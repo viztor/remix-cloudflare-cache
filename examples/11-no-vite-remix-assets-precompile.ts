@@ -1,5 +1,5 @@
 /**
- * Example 11 — Pure No-Vite Remix 3 Build (`remix-cache/build`).
+ * Example 11 — Pure No-Vite Remix 3 Build (`remix-cloudflare-cache/build`).
  *
  * Remix 3 defaults to `remix/assets` (Oxc + LightningCSS + native Import Maps)
  * with NO Vite build step. When deploying to Cloudflare Workers (which has no
@@ -18,7 +18,7 @@ import {
   precompileRemixAssets,
   prerenderStaticRoutes,
   type RemixAssetServerLike,
-} from "remix-cache/build";
+} from "remix-cloudflare-cache/build";
 
 export async function runNoViteCloudflareBuild(deps: {
   assetServer: RemixAssetServerLike;

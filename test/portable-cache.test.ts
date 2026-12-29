@@ -19,7 +19,7 @@ import {
   resetTagManifest,
   revalidateTag,
   runWithCacheContext,
-} from "remix-cache";
+} from "remix-cloudflare-cache";
 import {
   buildCloudflareCacheHeaders,
   createCloudflareRemixGateway,
@@ -30,24 +30,24 @@ import {
   serveApiWithStore,
   serveHtmlWithStore,
   serveScopedApiWithStore,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 import {
   cached,
   cachedLoader,
   invalidateDataKeys,
   readDataCache,
   resetDataCache,
-} from "remix-cache/data";
+} from "remix-cloudflare-cache/data";
 import {
   cachedFetchWithMeta,
   createCachedApiClient,
   resetFetchCache,
-} from "remix-cache/fetch";
+} from "remix-cloudflare-cache/fetch";
 import {
   createMockCacheApi,
   createMockR2Bucket,
   createWaitUntilCollector,
-} from "remix-cache/testing";
+} from "remix-cloudflare-cache/testing";
 import { beforeEach, test } from "vite-plus/test";
 
 import { useClock } from "./clock.ts";

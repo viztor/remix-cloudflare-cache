@@ -3,7 +3,7 @@
  *
  * Pure, runtime-agnostic rule compiler for Remix 3 applications (zero R2 store
  * or Workers Cache API runtime coupling; scoped response storage lives in
- * `scoped-store.ts` on `remix-cache/cloudflare`).
+ * `scoped-store.ts` on `remix-cloudflare-cache/cloudflare`).
  *
  * Supports:
  * - Dynamic parameterized route matching (`/co/:slug`, `/badge/:slug.svg`, `/places/*path`)

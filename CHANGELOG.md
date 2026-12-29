@@ -1,11 +1,19 @@
 ---
-tags: [remix-cache, changelog]
+tags: [remix-cloudflare-cache, changelog]
 status: note
 ---
 
 # Changelog
 
-All notable architectural and API changes to `remix-cache` are documented in this file. For rationale, rejected alternatives, and platform setbacks behind these decisions, see [docs/ARCHITECTURAL_DECISIONS.md](./docs/ARCHITECTURAL_DECISIONS.md).
+See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationale behind these changes.
+
+## [0.4.0]
+
+> [!important] New package name
+> Install `remix-cloudflare-cache` from npm. The unscoped npm package `remix-cache` belongs to a different project.
+
+- When upgrading from the 0.3.0 GitHub archive, replace the dependency and change the import prefix from `remix-cache` to `remix-cloudflare-cache`. All 14 entrypoints keep their existing suffixes. See [[README]] for examples.
+- The Vite plugin now uses `remix-cloudflare-cache/cloudflare` for generated Durable Object imports. Cache namespaces, HTTP headers, plugin IDs and stored keys retain their previous names.
 
 ## [0.3.0]
 

@@ -381,7 +381,7 @@ test("O(1) implicit path/layout tags + revalidatePath handle single-locale, all-
   );
 });
 
-test("remix-cache/i18n follows Next.js URL-only rendering by default plus query/cookie redirects, translatedPaths, hreflang, and prerender expansion", () => {
+test("remix-cloudflare-cache/i18n follows Next.js URL-only rendering by default plus query/cookie redirects, translatedPaths, hreflang, and prerender expansion", () => {
   const i18n = createI18nRouter({
     locales: ["en", "zh"] as const,
     defaultLocale: "en",
@@ -553,7 +553,7 @@ test("remix-cache/i18n follows Next.js URL-only rendering by default plus query/
   );
 });
 
-test("remix-cache/cf and cloudflare/config enforce verified schemas & 2-lane EdgeCache + 3-lane opt-in invariants", async () => {
+test("remix-cloudflare-cache/cf and cloudflare/config enforce verified schemas & 2-lane EdgeCache + 3-lane opt-in invariants", async () => {
   // cf-cli adapter matches @cloudflare/config strict Zod schema (`exports`, no `"default"` export, no `assets.directory`)
   const cf = createCfCacheConfig({ extraRunWorkerFirst: ["/api/*"] });
   assert.equal(cf.cache.enabled, false);

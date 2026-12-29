@@ -1,5 +1,5 @@
 ---
-tags: [remix-cache, cloudflare]
+tags: [remix-cloudflare-cache, cloudflare]
 status: note
 ---
 
@@ -77,7 +77,7 @@ When your Remix Worker acts as a **platform data provider** (serving sibling Wor
 //     props: { locale: "en" },
 //   })
 
-import { createServiceBindingClient } from "remix-cache/cloudflare";
+import { createServiceBindingClient } from "remix-cloudflare-cache/cloudflare";
 
 export function createCatalogClient(env: SiblingEnv) {
   return createServiceBindingClient(env.CATALOG_API, {
@@ -95,7 +95,7 @@ Because custom RPC methods **bypass Workers Cache (`cache.enabled`)**, wrap each
 
 ```ts
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { createCachedRpcMethod } from "remix-cache/cloudflare";
+import { createCachedRpcMethod } from "remix-cloudflare-cache/cloudflare";
 
 export class DataRpc extends WorkerEntrypoint<Cloudflare.Env> {
   getCompany = createCachedRpcMethod(
@@ -140,7 +140,7 @@ import {
   jsonResponse,
   revalidateTag,
   verifyRevalidationWebhook,
-} from "remix-cache";
+} from "remix-cloudflare-cache";
 
 export async function handleInboundRevalidation(request: Request, env: Env) {
   const verified = await verifyRevalidationWebhook(

@@ -3,15 +3,18 @@
  * D1 Read Replicas with Causal Bookmarks (#9), and AI Gateway / Workers AI (#11).
  */
 
-import { createIsolateLruCache } from "remix-cache";
+import { createIsolateLruCache } from "remix-cloudflare-cache";
 import {
   buildAiGatewayHeaders,
   createKvTieredCache,
   openD1ReadSession,
   readAiGatewayCacheStatus,
   withD1BookmarkHeader,
-} from "remix-cache/cloudflare";
-import type { D1DatabaseLike, KvNamespaceLike } from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
+import type {
+  D1DatabaseLike,
+  KvNamespaceLike,
+} from "remix-cloudflare-cache/cloudflare";
 
 export type TenantConfig = {
   tenantId: string;

@@ -1,5 +1,5 @@
 /**
- * `remix-cache/navigation` — Optional zero-client-JS `<Link>` and `<Form>`
+ * `remix-cloudflare-cache/navigation` — Optional zero-client-JS `<Link>` and `<Form>`
  * helpers for Remix 3.
  *
  * Designed as thin, completely optional sugar directly on top of **vanilla**

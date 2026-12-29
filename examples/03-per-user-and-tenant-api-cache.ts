@@ -15,12 +15,12 @@ import {
   invalidateScope,
   jsonResponse,
   runWithCacheContext,
-} from "remix-cache";
-import { serveScopedApiWithStore } from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache";
+import { serveScopedApiWithStore } from "remix-cloudflare-cache/cloudflare";
 import type {
   ExecutionContextLike,
   R2BucketLike,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 
 export type ScopedEnv = {
   CACHE_BUCKET: R2BucketLike;

@@ -12,8 +12,8 @@
  *   via readable prefix + SHA-256 suffix instead of silently bypassing R2
  */
 
-import { defineCacheRules } from "remix-cache";
-import { buildR2HtmlKey } from "remix-cache/cloudflare";
+import { defineCacheRules } from "remix-cloudflare-cache";
+import { buildR2HtmlKey } from "remix-cloudflare-cache/cloudflare";
 
 export type SiteProps = {
   surface: "item" | "outlet";

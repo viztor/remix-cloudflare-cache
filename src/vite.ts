@@ -1,11 +1,11 @@
 /**
- * Thin optional Vite plugin & SSR prerender harness (`remix-cache/vite`) for
+ * Thin optional Vite plugin & SSR prerender harness (`remix-cloudflare-cache/vite`) for
  * Remix 3 + Cloudflare Workers projects that use Vite (`@cloudflare/vite-plugin`
  * or `cf dev`/`cf build`).
  *
  * Zero hard dependency on `"vite"` — uses minimal structural plugin hooks,
  * resolves Vite lazily from the consumer workspace when booting a build-time
- * SSR prerender server, and delegates contract checks to `remix-cache/build`.
+ * SSR prerender server, and delegates contract checks to `remix-cloudflare-cache/build`.
  *
  * Composes up to six independent capabilities:
  * 1. **Entrypoint Contract Gate (`remix-cache:verify-entrypoints`)**: inspects
@@ -188,7 +188,7 @@ export type RemixCacheViteVirtualEntryOptions = {
   appModule: string;
   /** Optional Cloudflare Workers module specifier (defaults to `"cloudflare:workers"`). */
   cloudflareWorkersModule?: string;
-  /** Optional `remix-cache/cloudflare` specifier used when auto-exporting `ScopeEpochDO` / `TenantEpochDO`. */
+  /** Optional `remix-cloudflare-cache/cloudflare` specifier used when auto-exporting `ScopeEpochDO` / `TenantEpochDO`. */
   remixCacheCloudflareModule?: string;
   /** Export `ScopeEpochDO` automatically when `cache.scopeEpochDo` is enabled. Defaults to `true`. */
   exportScopeEpochDo?: boolean;
@@ -335,7 +335,7 @@ export function discoverPitlaneManifest(
  * `@cloudflare/vite-plugin` adds every transitive dependency imported by
  * `cloudflare.config.ts` into `server.fs.deny` alongside `cloudflare.config.ts`
  * itself. When `cloudflare.config.ts` shares runtime modules with the Worker
- * (such as `cache.config.ts`, `remix-cache/*`, or workspace shared packages),
+ * (such as `cache.config.ts`, `remix-cloudflare-cache/*`, or workspace shared packages),
  * Vite's dev `fetchModule` rejects `/@fs/...` loads in `workerd`.
  *
  * Returns `true` when a `server.fs.deny` entry should remain blocked (all glob
@@ -354,7 +354,7 @@ function shouldKeepFsDenyEntry(entry: string): boolean {
 }
 
 /**
- * Create the composable `remix-cache` Vite plugin stack.
+ * Create the composable `remix-cloudflare-cache` Vite plugin stack.
  */
 export function remixCacheVite(
   options: RemixCacheViteOptions = {}
@@ -396,7 +396,8 @@ export function remixCacheVite(
     const appModule = virtualOpt.appModule;
     const cfMod = virtualOpt.cloudflareWorkersModule ?? "cloudflare:workers";
     const rcCfMod =
-      virtualOpt.remixCacheCloudflareModule ?? "remix-cache/cloudflare";
+      virtualOpt.remixCacheCloudflareModule ??
+      "remix-cloudflare-cache/cloudflare";
     const includeEpochDo =
       (virtualOpt.exportScopeEpochDo ??
         virtualOpt.exportTenantEpochDo ??
@@ -494,7 +495,7 @@ export function remixCacheVite(
             }
             const msg = error instanceof Error ? error.message : String(error);
             server.config?.logger?.error(
-              `[remix-cache] Initial client hydration build failed (will retry on save): ${msg}`
+              `[remix-cloudflare-cache] Initial client hydration build failed (will retry on save): ${msg}`
             );
           }
         }
@@ -519,7 +520,7 @@ export function remixCacheVite(
             try {
               await runClientBuildAndAudit();
               server.config?.logger?.info(
-                "[remix-cache] Rebuilt client hydration bundle."
+                "[remix-cloudflare-cache] Rebuilt client hydration bundle."
               );
               if (reloadOnRebuild) {
                 server.ws?.send({ type: "full-reload" });
@@ -528,7 +529,7 @@ export function remixCacheVite(
               const msg =
                 error instanceof Error ? error.message : String(error);
               server.config?.logger?.error(
-                `[remix-cache] Client hydration rebuild failed: ${msg}`
+                `[remix-cloudflare-cache] Client hydration rebuild failed: ${msg}`
               );
             } finally {
               running = false;

@@ -9,7 +9,7 @@
  *   `edgeInvalidators` + R2 O(1) `tag-manifest`) for Workers Caching.
  * - **`caches.default` (Workers Cache API)** is PoP-local and zone-scoped on
  *   custom domains: `caches.default.delete()` clears only the current PoP.
- *   - On **Free/Pro/Business** plans (or `*.workers.dev`), rely on `remix-cache`'s
+ *   - On **Free/Pro/Business** plans (or `*.workers.dev`), rely on `remix-cloudflare-cache`'s
  *     built-in R2 O(1) `tag-manifest` (`revalidateTag()` / `updateTag()`), which
  *     works globally across all PoPs with zero Zone API token and zero Enterprise
  *     plan requirement.

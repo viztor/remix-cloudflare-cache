@@ -1,14 +1,14 @@
 ---
-tags: [remix-cache, build]
+tags: [remix-cloudflare-cache, build]
 status: note
 ---
 
 # Build, Prerender, and Deployment Guide
 
 > [!info] Using the package in another project
-> From a checkout of the package directory, use Node 22.18+ and pnpm. Run `pnpm install`, then `pnpm pack --out remix-cache.tgz`. In the consumer, run `pnpm add /path/to/remix-cache.tgz`. This runs the prepack build and selects the compiled ESM exports. See [[README]] for the request context, tier choices and examples.
+> Install with `pnpm add remix-cloudflare-cache`. To try a local change, run `pnpm install` and `pnpm pack --out cache.tgz` in the library checkout, then `pnpm add /path/to/cache.tgz` in the app. Use the pnpm-built archive for publication: it selects compiled ESM exports instead of the development TypeScript files. See [[README]] for the request context, tier choices and examples.
 
-This guide covers how to wire `remix-cache` into any Remix 3 + Cloudflare Workers build pipeline (using **Alchemy**, **`cf` CLI**, or **Wrangler** via `remix-cache/cloudflare/config`) and verify every cache layer locally and in production.
+This guide covers how to wire `remix-cloudflare-cache` into any Remix 3 + Cloudflare Workers build pipeline (using **Alchemy**, **`cf` CLI**, or **Wrangler** via `remix-cloudflare-cache/cloudflare/config`) and verify every cache layer locally and in production.
 
 ---
 
@@ -38,7 +38,7 @@ import { writeFile } from "node:fs/promises";
 import {
   DEFAULT_STATIC_HEADERS_RULES,
   generateStaticHeadersFile,
-} from "remix-cache/prerender";
+} from "remix-cloudflare-cache/prerender";
 
 const content = generateStaticHeadersFile([
   ...DEFAULT_STATIC_HEADERS_RULES,
@@ -82,7 +82,7 @@ Only prerender **immutable / pure-content routes** (guides, marketing, reference
 
 ```ts
 // scripts/prerender.mjs
-import { prerenderStaticRoutes } from "remix-cache/prerender";
+import { prerenderStaticRoutes } from "remix-cloudflare-cache/prerender";
 
 import { router } from "../app/router.ts";
 
@@ -110,13 +110,13 @@ console.log(
 );
 ```
 
-Passing `assetsDir: "public"` (or `clientOutDir` inside Vite's `buildApp` hook) writes snapshots into `public/__prerender/...`, cleans **only** `public/__prerender` (never touching built JS/CSS assets), writes any declared `staticFrames` into `public/_frames/...`, and audits the entire static root against Cloudflare's 20,000-file / 25 MiB caps. For Vite + `@pitlane/vite-plugin-remix` + Cloudflare Workers projects, wrap module loading in `withViteSsrPrerenderServer` from `remix-cache/vite` to stub `cloudflare:workers`, inject the built `__pitlane_assets_manifest.js`, and rewrite `clientEntry(import.meta.url, ...)` automatically.
+Passing `assetsDir: "public"` (or `clientOutDir` inside Vite's `buildApp` hook) writes snapshots into `public/__prerender/...`, cleans **only** `public/__prerender` (never touching built JS/CSS assets), writes any declared `staticFrames` into `public/_frames/...`, and audits the entire static root against Cloudflare's 20,000-file / 25 MiB caps. For Vite + `@pitlane/vite-plugin-remix` + Cloudflare Workers projects, wrap module loading in `withViteSsrPrerenderServer` from `remix-cloudflare-cache/vite` to stub `cloudflare:workers`, inject the built `__pitlane_assets_manifest.js`, and rewrite `clientEntry(import.meta.url, ...)` automatically.
 
 ---
 
 ## 4. Two-Path Deployment Adapters (Alchemy + `cf` CLI)
 
-`remix-cache` ships built-in subpath adapters for Cloudflare's `cf` CLI (`remix-cache/cf`), Wrangler (`remix-cache/cloudflare/config`), and Alchemy (`remix-cache/alchemy`, including its Vite Pitlane manifest bridge) — all backed by one shared, schema-verified config contract (`remix-cache/cloudflare/config`) while keeping `remix-cache/vite` 100% Alchemy-free.
+`remix-cloudflare-cache` ships built-in subpath adapters for Cloudflare's `cf` CLI (`remix-cloudflare-cache/cf`), Wrangler (`remix-cloudflare-cache/cloudflare/config`), and Alchemy (`remix-cloudflare-cache/alchemy`, including its Vite Pitlane manifest bridge) — all backed by one shared, schema-verified config contract (`remix-cloudflare-cache/cloudflare/config`) while keeping `remix-cloudflare-cache/vite` 100% Alchemy-free.
 
 You can deploy purely with **Alchemy**, purely with **`cf deploy`**, or run a **dual-path setup** (Alchemy for production deploys + `cf dev`/`cf build` for local dev & typegen) sharing one config object so local dev and production can never drift apart:
 
@@ -130,14 +130,14 @@ export const APP_CACHE_DEPLOY = {
 } as const;
 ```
 
-### Path 1: Alchemy (`alchemy.run.ts` via `remix-cache/alchemy`)
+### Path 1: Alchemy (`alchemy.run.ts` via `remix-cloudflare-cache/alchemy`)
 
 ```ts
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import {
   createAlchemyCacheBucketProps,
   withAlchemyRemixCache,
-} from "remix-cache/alchemy";
+} from "remix-cloudflare-cache/alchemy";
 
 const cacheBucket =
   yield *
@@ -168,11 +168,11 @@ const worker =
 
 _(For greenfield stacks, `createAlchemyRemixWorker(Cloudflare, "AppWeb", { ... })` also binds `CF_VERSION_METADATA` automatically.)_
 
-### Path 2: Cloudflare `cf` CLI (`cloudflare.config.ts` via `remix-cache/cf`)
+### Path 2: Cloudflare `cf` CLI (`cloudflare.config.ts` via `remix-cloudflare-cache/cf`)
 
 ```ts
 import { bindings, defineConfig } from "cf/config";
-import { defineCfRemixCacheConfig } from "remix-cache/cf";
+import { defineCfRemixCacheConfig } from "remix-cloudflare-cache/cf";
 
 import * as entrypoint from "./worker.ts" with { type: "cf-worker" };
 
@@ -218,7 +218,7 @@ export default defineCfRemixCacheConfig(
 
 ## 5. Package Scripts & Documentation Build
 
-Run these from the package directory, including in a standalone checkout. From the workspace root, use `pnpm --filter remix-cache run <script>`. For development, use Node 22.18+, 24.11+ or 26+ on a supported release line. `pnpm install` supplies Vite+ locally.
+Run these from the repository root. For development, use Node 22.18+, 24.11+ or 26+ on a supported release line. `pnpm install` supplies Vite+ locally.
 
 | Script | Purpose |
 | --- | --- |

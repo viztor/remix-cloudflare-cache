@@ -1,10 +1,10 @@
 /**
- * Safe Cloudflare deployment configuration builders (`remix-cache/cloudflare/config`).
+ * Safe Cloudflare deployment configuration builders (`remix-cloudflare-cache/cloudflare/config`).
  *
  * Encodes Cloudflare Workers Caching's four load-bearing deployment invariants
  * directly into schema-verified builders for **`cf` CLI** (`@cloudflare/config`)
  * and **Wrangler** (`wrangler.jsonc`), plus the canonical resolver reused by
- * companion deploy adapters such as `remix-cache-alchemy`:
+ * companion deploy adapters such as `remix-cloudflare-cache/alchemy`:
  *
  * 1. **Worker-level `cache.enabled` is ALWAYS `false`, `crossVersionCache` defaults to `true`**:
  *    - Keeping `default` uncached lets auth, actions, PPR streams, and private APIs
@@ -143,7 +143,7 @@ export type CloudflareCacheConfigInput = {
   compatibilityFlags?: readonly string[];
   /**
    * Auto-wire the multi-channel SQLite `ScopeEpochDO` Durable Object export +
-   * binding across `cf`, Wrangler, Alchemy, and `remix-cache/vite`.
+   * binding across `cf`, Wrangler, Alchemy, and `remix-cloudflare-cache/vite`.
    * Pass `true` for defaults (`exportName: "ScopeEpochDO"`, `bindingName: "SCOPE_EPOCH"`).
    */
   scopeEpochDo?: ScopeEpochDoConfigInput;
@@ -222,7 +222,7 @@ function buildRunWorkerFirstList(
 /**
  * Validate and normalize shared Cloudflare cache deployment options once so
  * `cf` (`cloudflare.config.ts`), Wrangler, and optional adapters like
- * `remix-cache-alchemy` stay in strict lockstep.
+ * `remix-cloudflare-cache/alchemy` stay in strict lockstep.
  */
 export function resolveCloudflareCacheConfig(
   input?: CloudflareCacheConfigInput

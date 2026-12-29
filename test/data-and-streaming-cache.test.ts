@@ -768,7 +768,7 @@ test("opt-in remixCache({ patchGlobalFetch: true }) caches plain fetch({ revalid
   }
 });
 
-test("Static <Frame> Pattern A (Remix 3.4 PPR loading=lazy) and Pattern B (prerender staticFrames + remix-cache/client)", async () => {
+test("Static <Frame> Pattern A (Remix 3.4 PPR loading=lazy) and Pattern B (prerender staticFrames + remix-cloudflare-cache/client)", async () => {
   // Pattern A: Real Remix 3.4 `<Frame loading="lazy">` bakes ONLY fallback into static HTML with 0 resolveFrame calls!
   let resolveFrameCalls = 0;
   const pprStream = renderToStream(
@@ -804,7 +804,7 @@ test("Static <Frame> Pattern A (Remix 3.4 PPR loading=lazy) and Pattern B (prere
   assert.match(pprHtml, /Checking live stock\.\.\./);
   assert.match(pprHtml, /\/frames\/stock\/journal-coat/);
 
-  // Pattern B: Build-time `/_frames/<target>/<path>/index.html` + browser-safe `remix-cache/client`
+  // Pattern B: Build-time `/_frames/<target>/<path>/index.html` + browser-safe `remix-cloudflare-cache/client`
   assert.equal(
     buildStaticFrameAssetPath("docs-pane", "/docs/caching"),
     "/_frames/docs-pane/docs/caching/index.html"

@@ -245,7 +245,7 @@ test("createCloudflareEntrypoints + createMockWorkersCacheRuntime simulate 2-lan
   );
 });
 
-test("remix-cache/build verifies static ESM exports, client entries, and no-Vite remix/assets precompilation", async () => {
+test("remix-cloudflare-cache/build verifies static ESM exports, client entries, and no-Vite remix/assets precompilation", async () => {
   const tmp = await mkdtemp(join(tmpdir(), "remix-cache-build-test-"));
   try {
     // 1. Comment/string/regex-aware static ESM export extraction (including quotes inside regex literals like /['"&<>]/g)
@@ -444,7 +444,7 @@ test("remix-cache/build verifies static ESM exports, client entries, and no-Vite
   }
 });
 
-test("remix-cache/vite plugin generates virtual entry, enforces writeBundle gate, and coordinates client build", async () => {
+test("remix-cloudflare-cache/vite plugin generates virtual entry, enforces writeBundle gate, and coordinates client build", async () => {
   let clientBuilds = 0;
   let prerenderRuns = 0;
 
@@ -627,10 +627,9 @@ test("remix-cache/vite plugin generates virtual entry, enforces writeBundle gate
       vPlug.resolveId!("./app/cache-app", vId),
       join(tmpVite, "app", "cache-app.ts")
     );
-    assert.match(
-      vPlug.load!(vId)!,
-      /createTenantEpochDurableObject\(DurableObject\)/
-    );
+    const worker = vPlug.load!(vId)!;
+    assert.match(worker, /createTenantEpochDurableObject\(DurableObject\)/);
+    assert.ok(worker.includes('from "remix-cloudflare-cache/cloudflare"'));
 
     const gatePlug = extPlugins.find(
       (p) => p.name === "remix-cache:verify-entrypoints"

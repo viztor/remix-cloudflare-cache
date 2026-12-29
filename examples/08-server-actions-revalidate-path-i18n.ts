@@ -11,13 +11,13 @@ import {
   refresh,
   revalidatePath,
   updateTag,
-} from "remix-cache";
+} from "remix-cloudflare-cache";
 import {
   createCacheDiagnosticsHandler,
   createCloudflareRemixApp,
-} from "remix-cache/cloudflare";
-import type { R2BucketLike } from "remix-cache/cloudflare";
-import { createI18nRouter } from "remix-cache/i18n";
+} from "remix-cloudflare-cache/cloudflare";
+import type { R2BucketLike } from "remix-cloudflare-cache/cloudflare";
+import { createI18nRouter } from "remix-cloudflare-cache/i18n";
 
 export type I18nAppEnv = {
   CACHE_BUCKET: R2BucketLike;

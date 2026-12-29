@@ -1,5 +1,5 @@
 ---
-tags: [remix-cache, architecture]
+tags: [remix-cloudflare-cache, architecture]
 status: note
 ---
 
@@ -7,7 +7,7 @@ status: note
 
 > [!info] See [[CHANGELOG]] for behavior changes since each decision.
 
-This document records the key architectural decisions made while designing and hardening `remix-cache` for Remix 3 + Cloudflare Workers, **which alternatives were evaluated and rejected**, and **every concrete runtime/bundler/platform setback we encountered** so we never re-litigate or rediscover the same traps.
+This document records the key architectural decisions made while designing and hardening `remix-cloudflare-cache` for Remix 3 + Cloudflare Workers, **which alternatives were evaluated and rejected**, and **every concrete runtime/bundler/platform setback we encountered** so we never re-litigate or rediscover the same traps.
 
 ---
 
@@ -17,13 +17,13 @@ This document records the key architectural decisions made while designing and h
 | --- | --- | --- | --- |
 | [ADR-01](#adr-01-cdn-build-track-asset-first-hybrid-track-b) | CDN Build Track (Static vs Asset-First Hybrid vs Worker-First) | **Track B: Asset-First Hybrid** (shield `/__prerender/*` only) | Adopted |
 | [ADR-02](#adr-02-keep-remix-3-ui-and-routes-native-reject-shadow-meta-framework-wrappers) | Custom `page()`/`action()`/`definePage()`/`<Link>`/`<Form>` wrappers | **Reject route/controller wrappers**; optional zero-JS `<Link>`/`<Form>` only | Adopted |
-| [ADR-03](#adr-03-isolate-alchemy--pitlane-bridge-onto-remix-cachealchemy) | Alchemy deploy & Vite Pitlane manifest bridge placement | **Dedicated `remix-cache/alchemy` subpath** (`remix-cache/vite` stays pure) | Adopted |
+| [ADR-03](#adr-03-isolate-alchemy--pitlane-bridge-onto-remix-cloudflare-cachealchemy) | Alchemy deploy & Vite Pitlane manifest bridge placement | **Dedicated `remix-cloudflare-cache/alchemy` subpath** (`remix-cloudflare-cache/vite` stays pure) | Adopted |
 | [ADR-04](#adr-04-bottom-up-data-layer-caching--dynamic-bailout-nostore) | Route-only HTTP caching vs data-layer `cached()` + `noStore()` | **Bottom-up data-layer bubbling** + L1/L2 survival inside `noStore()` routes | Adopted |
 | [ADR-05](#adr-05-streaming-rendertostream-als-wrapping-pendingchildren--invalidationfence) | Handling lazy Remix 3 `renderToStream()` + concurrent mutations | **ALS-bound stream wrapper + tee + `pendingChildren` + `InvalidationFence`** | Adopted |
 | [ADR-06](#adr-06-byte-bounded-uint8array-l1-lru--workerd-safe-singleflight) | Cold PoP bursts & isolate RAM safety in `workerd` | **16 MiB / 256 KiB `ByteBoundedLruCache` + self-healing `SingleflightGroup`** | Adopted |
 | [ADR-07](#adr-07-cloudflare-cache-namespaces-zone-purge-vs-workers-caching-vs-r2-tag-manifest) | Global L2 invalidation & Cloudflare Zone Purge vs Workers Cache | **Separate namespaces**: Workers Cache + R2 `tag-manifest` default; Zone API Enterprise `caches.default` only | Adopted |
 | [ADR-08](#adr-08-blocking-frame-ssr-coordination-prefetchframes--seedframedata) | Sequential blocking `<Frame>` waterfalls & duplicate D1 reads | **Per-request `RootRequestTree` (`prefetchFrames` + `createFrameSeed`)** | Adopted |
-| [ADR-09](#adr-09-static-frame-prerendering-pattern-a--b--20000-file-asset-budget-guard) | Static `<Frame>` switching & Cloudflare Static Assets limits | **Pattern A (`loading="lazy"`) + Pattern B (`remix-cache/client`) + `auditStaticAssetsBudget`** | Adopted |
+| [ADR-09](#adr-09-static-frame-prerendering-pattern-a--b--20000-file-asset-budget-guard) | Static `<Frame>` switching & Cloudflare Static Assets limits | **Pattern A (`loading="lazy"`) + Pattern B (`remix-cloudflare-cache/client`) + `auditStaticAssetsBudget`** | Adopted |
 | [ADR-10](#adr-10-verified-runtime-bundler--platform-setbacks-log) | Verified platform/tooling gotchas | Permanent anti-regression checklist | Reference |
 | [ADR-14](#adr-14-cache-hardening-review-decisions-2026-12-15) | Hardening review: isolation, dispatch, key safety, tag fallback, TTL, fetch/private semantics | **Fail closed on unscoped private cache; representation-aware dispatch; durable per-tag fallback; age-aware L2** | Adopted |
 
@@ -34,7 +34,7 @@ This document records the key architectural decisions made while designing and h
 ### Options Evaluated
 
 1. **Track A — Pure Static CDN**: `$0` Worker compute, zero dynamic bindings/D1/auth. Unusable for apps with live directories, auth, or dynamic APIs.
-2. **Track B — Asset-First Hybrid (`runWorkerFirst: ["/__prerender/*"]` or omitted)**: Static files (`/assets/*`, images, fonts, static HTML) serve directly from Cloudflare Static Assets for `$0` Worker CPU; dynamic routes and `/__prerender/*` misses hit the Worker + `remix-cache`.
+2. **Track B — Asset-First Hybrid (`runWorkerFirst: ["/__prerender/*"]` or omitted)**: Static files (`/assets/*`, images, fonts, static HTML) serve directly from Cloudflare Static Assets for `$0` Worker CPU; dynamic routes and `/__prerender/*` misses hit the Worker + `remix-cloudflare-cache`.
 3. **Track C — Worker-First (`runWorkerFirst: true`)**: Every static JS, CSS, font, image, and HTML request invokes the Worker first.
 
 ### Decision & Rationale
@@ -48,7 +48,7 @@ Choose **Track B**. Track C negates the latency and billing point of Cloudflare 
 ### Options Evaluated
 
 1. **Next.js-style shadow wrapper layer** (`page()`, `action()`, `definePage()`, `defineAction()`, `registerPages()`, mandatory `<Link>`/`<Form>`/`<Frame>` wrappers, `/_frames/main/*` duplication for every static page).
-2. **100% native Remix 3 + declarative middleware + strictly optional sugar**: plain `<a>`, `<form>`, `<Frame>`, vanilla `remix/routes`, explicit `remixCache()` + `cache()` middleware, and an optional zero-JS `remix-cache/navigation` subpath (`<Link>` and `<Form>` only).
+2. **100% native Remix 3 + declarative middleware + strictly optional sugar**: plain `<a>`, `<form>`, `<Frame>`, vanilla `remix/routes`, explicit `remixCache()` + `cache()` middleware, and an optional zero-JS `remix-cloudflare-cache/navigation` subpath (`<Link>` and `<Form>` only).
 
 ### Verified Setback That Settled This
 
@@ -60,21 +60,21 @@ Inspecting `@remix-run/fetch-router@1.1.0` (`dist/lib/route-map.js:48`):
 ### Decision & Rationale
 
 - **Deleted / never built**: `page()`, `action()`, `definePage()`, `defineAction()`, `registerPages()`, custom `<Frame>`.
-- **Kept strictly optional**: [`src/navigation.ts`](../src/navigation.ts) (`remix-cache/navigation`) provides zero-client-JS `<Link>` and `<Form>` directly over **vanilla `remix/routes` `Route` objects or plain URL strings** (giving compile-time `params` inference, default `data-rmx-prefetch="intent"`, `_blank` `rel="noopener noreferrer"`, `_method` hidden inputs for `PUT`/`PATCH`/`DELETE`, and GET query-to-hidden-input preservation). Core caching never depends on it.
+- **Kept strictly optional**: [`src/navigation.ts`](../src/navigation.ts) (`remix-cloudflare-cache/navigation`) provides zero-client-JS `<Link>` and `<Form>` directly over **vanilla `remix/routes` `Route` objects or plain URL strings** (giving compile-time `params` inference, default `data-rmx-prefetch="intent"`, `_blank` `rel="noopener noreferrer"`, `_method` hidden inputs for `PUT`/`PATCH`/`DELETE`, and GET query-to-hidden-input preservation). Core caching never depends on it.
 
 ---
 
-## ADR-03: Isolate Alchemy + Pitlane Bridge onto `remix-cache/alchemy`
+## ADR-03: Isolate Alchemy + Pitlane Bridge onto `remix-cloudflare-cache/alchemy`
 
 ### Options Evaluated
 
 1. Ship a separate workspace package `packages/remix-cache-alchemy`.
-2. Mix Alchemy Vite bridge code into `remix-cache/vite`.
-3. Put all Alchemy deploy + Vite Pitlane manifest bridge code onto a dedicated subpath `remix-cache/alchemy`.
+2. Mix Alchemy Vite bridge code into `remix-cloudflare-cache/vite`.
+3. Put all Alchemy deploy + Vite Pitlane manifest bridge code onto a dedicated subpath `remix-cloudflare-cache/alchemy`.
 
 ### Decision & Rationale
 
-Adopted **Option 3** ([`src/alchemy.ts`](../src/alchemy.ts)). Option 1 added redundant workspace package/lockfile friction; Option 2 polluted pure Vite/`cf` users with Alchemy-specific logic. On `remix-cache/alchemy`, `alchemyPitlaneManifestPlugin()` and `remixCacheAlchemyVite()` automatically no-op unless `process.env.ALCHEMY_CLOUDFLARE_VITE_INJECTED === "1"`, keeping `remix-cache/vite` 100% pure Vite/Cloudflare.
+Adopted **Option 3** ([`src/alchemy.ts`](../src/alchemy.ts)). Option 1 added redundant workspace package/lockfile friction; Option 2 polluted pure Vite/`cf` users with Alchemy-specific logic. On `remix-cloudflare-cache/alchemy`, `alchemyPitlaneManifestPlugin()` and `remixCacheAlchemyVite()` automatically no-op unless `process.env.ALCHEMY_CLOUDFLARE_VITE_INJECTED === "1"`, keeping `remix-cloudflare-cache/vite` 100% pure Vite/Cloudflare.
 
 ---
 
@@ -166,7 +166,7 @@ Cloudflare Workers has **three distinct cache planes** that do **NOT** share inv
 ### Two Static `<Frame>` Patterns (Zero Custom `<Link>` Required)
 
 1. **Pattern A — Partial Prerendering (PPR)**: Static CDN page renders `<Frame loading="lazy" src="/frames/..." fallback={<div>...</div>} />`. Verified against real Remix 3.4 `renderToStream()`: `resolveFrame` runs `0` times at build time and only the fallback element is baked into static HTML. _(Requirement: `fallback` must be a real DOM element like `<div>` so Remix's `IntersectionObserver` can attach to it.)_
-2. **Pattern B — Persistent Static Panes (`/_frames/<target>/*`)**: [`src/client.ts`](../src/client.ts) (`remix-cache/client`, zero `node:*` imports) provides `createStaticFrameResolver` and `createStaticFramePrefetch` for `app/client/entry.ts`, rewriting `GET` requests for declared `staticFrames` to `/_frames/<target>/<path>/` while keeping 100% vanilla `<a href="..." data-rmx-target="docs-pane">` links and clean browser URLs. [`src/prerender.ts`](../src/prerender.ts) supports `staticFrames` to emit `/_frames/<target>/<path>/index.html`.
+2. **Pattern B — Persistent Static Panes (`/_frames/<target>/*`)**: [`src/client.ts`](../src/client.ts) (`remix-cloudflare-cache/client`, zero `node:*` imports) provides `createStaticFrameResolver` and `createStaticFramePrefetch` for `app/client/entry.ts`, rewriting `GET` requests for declared `staticFrames` to `/_frames/<target>/<path>/` while keeping 100% vanilla `<a href="..." data-rmx-target="docs-pane">` links and clean browser URLs. [`src/prerender.ts`](../src/prerender.ts) supports `staticFrames` to emit `/_frames/<target>/<path>/index.html`.
 
 ### Cloudflare Static Assets Budget Guard
 
@@ -224,7 +224,7 @@ Concrete bugs encountered and fixed during development — consult before modify
 
 - **Context**: Multi-locale Remix 3 apps fall into two caching topologies with incompatible cache-key rules:
   - **Topology A (URL-prefixed / subdomain, e.g. `/co` vs. `/zh/co`)**: Preferred for public SEO sites and Tier 1 prerendering (`1 URL = 1 language`). The pathname already partitions the cache — adding `/loc:<locale>` or `Vary: Accept-Language, Cookie` is redundant and harmful (fragmenting CDN caches and risking `/zh/zh/` path mismatches).
-  - **Topology B (URL-less negotiated via cookie / `Accept-Language` at `/dashboard`)**: Never key on raw `Accept-Language` (thousands of browser permutations collapse hit rate). Quantize via `createI18nRouter()` (`remix-cache/i18n`) into a closed locale set (`N` buckets), inject `/loc:<locale>` into `createFrameCacheKey()` ONLY when `fromUrl === false`, propagate the resolved locale across outer documents and internal SSR `<Frame>`s in lockstep, stamp `Content-Language`, and append `Vary: Accept-Language, Cookie` only on negotiated (`fromUrl === false`) responses.
+  - **Topology B (URL-less negotiated via cookie / `Accept-Language` at `/dashboard`)**: Never key on raw `Accept-Language` (thousands of browser permutations collapse hit rate). Quantize via `createI18nRouter()` (`remix-cloudflare-cache/i18n`) into a closed locale set (`N` buckets), inject `/loc:<locale>` into `createFrameCacheKey()` ONLY when `fromUrl === false`, propagate the resolved locale across outer documents and internal SSR `<Frame>`s in lockstep, stamp `Content-Language`, and append `Vary: Accept-Language, Cookie` only on negotiated (`fromUrl === false`) responses.
 - **Downsides of Topology B**:
   - Cannot use `$0` static CDN prerendering (same URL serves multiple bodies).
   - On Cloudflare 2-entrypoint Workers (`EdgeCache`), `Vary: Accept-Language` / `Vary: Cookie` are scrubbed by Workers Caching — Topology B must resolve the quantized locale in the uncached `default` gateway and pass it as `ctx.props.locale` to `EdgeCache`. Prefer Topology A whenever URLs are public.

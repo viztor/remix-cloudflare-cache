@@ -10,16 +10,16 @@ import {
   runWithCacheContext,
   verifyRevalidationWebhook,
   withCorsApiCache,
-} from "remix-cache";
+} from "remix-cloudflare-cache";
 import {
   createCachedRpcMethod,
   createServiceBindingClient,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 import type {
   ExecutionContextLike,
   R2BucketLike,
   ServiceBindingLike,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 
 export type ProducerDeps = {
   r2: R2BucketLike;

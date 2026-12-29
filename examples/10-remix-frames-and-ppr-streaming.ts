@@ -17,7 +17,7 @@ import {
   type CloudflareRemixApp,
   type R2BucketLike,
   type WorkerEntrypointConstructorLike,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 
 export type FramePprEnv = {
   CACHE_BUCKET: R2BucketLike;

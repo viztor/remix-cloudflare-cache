@@ -9,13 +9,16 @@
  *    `serveStaticAsset()`.
  */
 
-import { CACHE_HEADER_PRESETS, serveStaticAsset } from "remix-cache/cloudflare";
-import type { AssetFetcherLike } from "remix-cache/cloudflare";
+import {
+  CACHE_HEADER_PRESETS,
+  serveStaticAsset,
+} from "remix-cloudflare-cache/cloudflare";
+import type { AssetFetcherLike } from "remix-cloudflare-cache/cloudflare";
 import {
   buildPrerenderAssetPath,
   DEFAULT_STATIC_HEADERS_RULES,
   generateStaticHeadersFile,
-} from "remix-cache/prerender";
+} from "remix-cloudflare-cache/prerender";
 
 export function buildPublicHeadersFile(): string {
   return generateStaticHeadersFile([

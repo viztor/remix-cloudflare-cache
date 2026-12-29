@@ -1,5 +1,5 @@
 /**
- * `remix-cache/client` — Browser-safe (zero `node:*` imports) helpers for
+ * `remix-cloudflare-cache/client` — Browser-safe (zero `node:*` imports) helpers for
  * Pattern B static `<Frame>` switching on Cloudflare's asset-first CDN.
  *
  * Lets your entire application keep 100% vanilla `<a href="/docs/caching/" data-rmx-target="docs-pane">`
@@ -12,7 +12,7 @@
  * import {
  *   createStaticFramePrefetch,
  *   createStaticFrameResolver,
- * } from "remix-cache/client";
+ * } from "remix-cloudflare-cache/client";
  *
  * const STATIC_FRAMES = ["docs-pane"] as const;
  *

@@ -73,7 +73,7 @@ export type CacheStoragePutOptions = {
 };
 
 /**
- * Swappable durable object-storage contract for `remix-cache`.
+ * Swappable durable object-storage contract for `remix-cloudflare-cache`.
  *
  * Structurally assignable to `R2BucketLike`, so any `CacheStorageAdapter` can
  * back route-level `cache({ storage })`, Layer 2 `cachedLoader()`/`cached()`,

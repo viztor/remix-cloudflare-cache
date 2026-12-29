@@ -1,5 +1,5 @@
 ---
-tags: [remix-cache, cloudflare]
+tags: [remix-cloudflare-cache, cloudflare]
 status: note
 ---
 
@@ -20,7 +20,7 @@ Historically, Workers always executed _before_ Cloudflare's cache. With **Worker
 
 ## 1. Master 11-Mechanism Comparison Matrix
 
-| # | Cache Mechanism | Architectural Layer | Scope & Replication | Latency / TTL Window | Invalidation & Consistency | Best Fit & Primary Gotcha | `remix-cache` Helper |
+| # | Cache Mechanism | Architectural Layer | Scope & Replication | Latency / TTL Window | Invalidation & Consistency | Best Fit & Primary Gotcha | `remix-cloudflare-cache` Helper |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **1** | **Workers Cache** (`cache.enabled`) | Edge HTTP | Worker-owned, global **2-tier** cache (eyeball PoP + upper tier); collapses concurrent misses (incl. streams) | ~1–10 ms; RFC 9111 `Cloudflare-CDN-Cache-Control` > `CDN-Cache-Control` > `Cache-Control` | Eventual; `ctx.cache.purge()` / `ctx.cache.invalidate()` by tags/prefix/all (**Zone Purge has no effect**; Free-tier 5 req/min burst 25 purge cap on all plans) | SSR HTML & public GET APIs. **0 ms CPU on HIT**, ignores `Host` (keyed by entrypoint + path/query + version + `ctx.props`), and **enabling at top-level bills standard Worker request rates on static assets too** — keep `default` uncached and enable on named entrypoints (`PageCache`, `ApiCache`). | `createCloudflareRemixGateway`, `serveHtmlWithStore`, `serveApiWithStore`, `revalidateTag` |
 | **2** | **Cache API** (`caches.default` / `caches.open`) | Edge HTTP | **Single data center (PoP-local)**; ephemeral; no Tiered Cache or request collapsing | ~1–5 ms local; `Cache-Control` only (ignores `CDN-Cache-Control`) | `cache.delete()` is local PoP only; zone tag purge for `caches.default` | Custom synthetic GET keys, hashed `POST`s, auth-validated APIs, L2 in front of R2. Worker still boots; shares subrequest quota (50 Free / 1,000 Paid); 512 MB cap; **`*.workers.dev` is a no-op**; **silently skips `Vary` other than `Accept-Encoding`**; throws on `206` & `Vary: *`; skips `Set-Cookie`; strips `Cache-Tag` on `match()`. | `createWorkersCacheApiStore`, `sanitizeForWorkersCacheApi`, `cachedFetch({ strategy: "workers-cache-api" })` |
@@ -32,7 +32,7 @@ Historically, Workers always executed _before_ Cloudflare's cache. With **Worker
 | **7** | **Durable Objects** (`this.*` + SQLite cache) | Isolate & KV | Single active global instance per ID | ~0 ms in-RAM inside DO (+ network hop to DO) | **Strongly consistent**; instant in-object mutation | Mutable per-tenant/room state, credit balances, rate limits, stampede coordination. SQLite `ctx.storage` includes an automatic in-memory read cache. Keep state on `this.*`, never module globals. | Architectural (pair with `requestCache` / R2 archives) |
 | **8** | **Hyperdrive Query Cache** | DB & Storage | Edge SQL cache + regional connection pool | Default `60s` `max_age` + `15s` SWR (max 1 hr) | TTL expiry only (no per-row SQL purge) | Postgres/MySQL read-heavy catalogs & dashboards. **Bind two configs**: `DB_CACHED` for reads, `DB_FRESH` (`--caching-disabled`) for auth/billing/read-after-write. Strip `NOW()`/`RANDOM()` **even from SQL comments**. | Architectural (dual binding pattern) |
 | **9** | **D1 Read Replicas** (`withSession`) | DB & Storage | Global regional SQLite replicas | Local regional read (**~2–15 ms**) at **`$0` extra cost** | Async replication; **causal consistency via Session bookmarks** (`x-d1-bookmark`) | Global low-latency SQLite reads (SSR, autocomplete, profiles). **Must call `env.DB.withSession(...)`** — calling `env.DB.prepare(...)` directly still routes to primary! | `openD1ReadSession`, `withD1BookmarkHeader` |
-| **10** | **R2 + Smart Tiered Cache** (and R2 backing store) | DB & Storage | Custom Domain + Smart Tiered Cache (public) OR global R2 read from Worker (`remix-cache`) | CDN edge HIT (up to 512 MB/file; 5 GB Ent.) or ~15–60 ms R2 Worker read | Zone Purge (public Custom Domain) OR O(1) R2 `tags/v1/` manifest (`remix-cache`) | Zero-egress blobs, Parquet/JSON artifacts, and durable backing store (`html/<ver>/`, `api/v1/`, `data/v1/`, `fetch/v1/`, `scoped/v1/`). **`r2.dev` URLs never cache**; HTML/JSON on Custom Domains require a Cache Rule. | `serveHtmlWithStore`, `serveApiWithStore`, `serveScopedApiWithStore`, `cachedLoader`, `cachedFetch` |
+| **10** | **R2 + Smart Tiered Cache** (and R2 backing store) | DB & Storage | Custom Domain + Smart Tiered Cache (public) OR global R2 read from Worker (`remix-cloudflare-cache`) | CDN edge HIT (up to 512 MB/file; 5 GB Ent.) or ~15–60 ms R2 Worker read | Zone Purge (public Custom Domain) OR O(1) R2 `tags/v1/` manifest (`remix-cloudflare-cache`) | Zero-egress blobs, Parquet/JSON artifacts, and durable backing store (`html/<ver>/`, `api/v1/`, `data/v1/`, `fetch/v1/`, `scoped/v1/`). **`r2.dev` URLs never cache**; HTML/JSON on Custom Domains require a Cache Rule. | `serveHtmlWithStore`, `serveApiWithStore`, `serveScopedApiWithStore`, `cachedLoader`, `cachedFetch` |
 | **11** | **AI Gateway & Workers AI Cache** | AI Inference | Global edge response hash (AI Gateway) + GPU prompt-prefix cache (Workers AI) | `cf-aig-cache-ttl` / `cf-aig-cache-key`; prefill token reuse | Per-request `cf-aig-skip-cache: true` bypass | Cutting LLM latency and token spend. Exact body match (or normalized `cf-aig-cache-key`) for AI Gateway; **identically ordered static system prompt + tools + `x-session-affinity`** for Workers AI prefix caching. | `buildAiGatewayHeaders`, `readAiGatewayCacheStatus` |
 
 ---
@@ -46,9 +46,9 @@ Historically, Workers always executed _before_ Cloudflare's cache. With **Worker
 - **Why Zone Cache Rules don't cache Custom Domain Workers**: On a Workers Custom Domain (`www.example.com`), the Worker _is_ the origin—Zone Cache Rules with `respect_origin` only annotate upstream origin fetches (Worker **Routes** in front of a traditional server) and never cache responses synthesized by a Custom Domain Worker. Use **Workers Cache** instead.
 - **Zero CPU + Request Collapsing**: On a Workers Cache HIT, Cloudflare serves directly from its 2-tier cache (eyeball PoP + consolidated upper tier) with **0 ms Worker CPU** and collapses concurrent misses (including streaming responses) so bursts run your Worker once per PoP.
 - **THE STATIC ASSETS BILLING TRAP**: Turning on top-level `cache: { enabled: true }` on the whole Worker causes Cloudflare to bill standard Worker request rates on **every incoming request—including static assets and worker-to-worker service binding calls that would otherwise be free**!
-  - **Best practice (`remix-cache` default)**: Keep top-level `cache: { enabled: false }` (so direct static assets stay **free & unlimited**) and enable `cache: { enabled: true }` strictly on named `WorkerEntrypoint` classes (`PageCache` for HTML, `ApiCache` for public JSON/SVG/XML), keeping `default` uncached as a thin gateway!
+  - **Best practice (`remix-cloudflare-cache` default)**: Keep top-level `cache: { enabled: false }` (so direct static assets stay **free & unlimited**) and enable `cache: { enabled: true }` strictly on named `WorkerEntrypoint` classes (`PageCache` for HTML, `ApiCache` for public JSON/SVG/XML), keeping `default` uncached as a thin gateway!
 - **Host-less Cache Key & Multi-Tenancy**: Workers Cache keys by `(entrypoint, path, query [exact param order!], Worker version [unless cross_version_cache: true], ctx.props, X-Forwarded-Host)` — **it ignores `Host`**. Always fold surface/brand/locale into `{ props }` + canonical `cf: { cacheKey }`.
-- **Purge Scope & Rate Limits**: Zone purges **never** touch Workers Cache. Only `ctx.cache.purge()` / `ctx.cache.invalidate()` on that exact entrypoint work, and Cloudflare applies Free-tier limits across **all plans**: **5 req/min (burst 25), up to 100 tags/req** account-wide. `remix-cache`'s `revalidateTag()` writes O(1) R2 `tags/v1/` markers first and batches up to 100 tags into 1 call per entrypoint so rate-limit spikes never break mutations.
+- **Purge Scope & Rate Limits**: Zone purges **never** touch Workers Cache. Only `ctx.cache.purge()` / `ctx.cache.invalidate()` on that exact entrypoint work, and Cloudflare applies Free-tier limits across **all plans**: **5 req/min (burst 25), up to 100 tags/req** account-wide. `remix-cloudflare-cache`'s `revalidateTag()` writes O(1) R2 `tags/v1/` markers first and batches up to 100 tags into 1 call per entrypoint so rate-limit spikes never break mutations.
 
 #### 2. Header Precedence & The `s-maxage` + `stale-while-revalidate` Conflict
 
@@ -83,7 +83,7 @@ Cloudflare-CDN-Cache-Control  >  CDN-Cache-Control  >  Cache-Control
 #### 5. Bounded Isolate L1 Memory (`createIsolateLruCache`)
 
 - Module-level maps survive warm invocations on one isolate (0 ms, `$0`), but Cloudflare enforces a hard **128 MB RAM limit** per isolate.
-- Always cap map size (`createIsolateLruCache({ maxEntries: 500, defaultTtlMs: 10_000 })`); `remix-cache` also bounds its internal L1 maps (`data-cache.ts`, `fetch-cache.ts`, `tag-manifest.ts`) via `config.maxIsolateEntries`.
+- Always cap map size (`createIsolateLruCache({ maxEntries: 500, defaultTtlMs: 10_000 })`); `remix-cloudflare-cache` also bounds its internal L1 maps (`data-cache.ts`, `fetch-cache.ts`, `tag-manifest.ts`) via `config.maxIsolateEntries`.
 - **Durable Object warning**: Multiple DO instances can share one Worker isolate — **never** store per-DO instance state in module-level variables; always attach it to `this.*` inside the DO class.
 
 #### 6a & 6b. Workers KV Classic vs Workers KV Instant (`createKvTieredCache`)
@@ -114,10 +114,10 @@ Cloudflare-CDN-Cache-Control  >  CDN-Cache-Control  >  Cache-Control
   - Authenticated read-your-own-writes: `openD1ReadSession(env.DB, { mode: "read-your-writes", request })` + `withD1BookmarkHeader(response, session)` to pass `x-d1-bookmark` round-trip.
   - Strong primary reads (auth/billing): `openD1ReadSession(env.DB, { mode: "primary" })` → `withSession("first-primary")`.
 
-#### 10. R2 + Smart Tiered Cache & Durable `remix-cache` Backing Store
+#### 10. R2 + Smart Tiered Cache & Durable `remix-cloudflare-cache` Backing Store
 
 - **Public R2 downloads**: Attach a **Custom Domain** (`r2.dev` disables caching), enable **Smart Tiered Cache**, and add a Zone Cache Rule if serving JSON or HTML (Cloudflare CDN skips HTML/JSON by default).
-- **Worker-orchestrated durable cache (`remix-cache`)**: One R2 bucket cleanly partitions six prefixes with a 30-day lifecycle rule:
+- **Worker-orchestrated durable cache (`remix-cloudflare-cache`)**: One R2 bucket cleanly partitions six prefixes with a 30-day lifecycle rule:
   - `html/<versionId>/...` — Layer 3 Tier 2 ISR HTML (auto-reset on UI deploy)
   - `api/<apiVersion>/...` — Layer 4 Public API (`/badge/*.svg`, `/sitemap.xml`, `/robots.txt`, **survives UI deploys**)
   - `scoped/<apiVersion>/<hmacScope>/...` — Per-user / per-tenant / per-segment private APIs (`Cache-Control: private`)

@@ -1,5 +1,5 @@
 ---
-tags: [remix-cache, guide]
+tags: [remix-cloudflare-cache, guide]
 status: note
 ---
 
@@ -7,7 +7,7 @@ status: note
 
 Caching static paths like `/about` is trivial. Production caching breaks on **dynamic URLs** (`/co/:slug`, `/zh/co/星光书店`, `/co?place=China&page=1&fbclid=abc`) and **authenticated per-user / per-tenant APIs** (`/api/me/saved`, `/api/org/:org/metrics`).
 
-This guide explains how `remix-cache` solves both cleanly with [keying.ts](../src/keying.ts) and [rules.ts](../src/rules.ts).
+This guide explains how `remix-cloudflare-cache` solves both cleanly with [keying.ts](../src/keying.ts) and [rules.ts](../src/rules.ts).
 
 ---
 
@@ -65,7 +65,7 @@ Every key built by `buildDeterministicCacheKey()` encodes five explicit dimensio
 Instead of scattering `if (path.startsWith(...))` checks across gateway, cache-key, policy, and tag helpers, declare one ordered rule table (first match wins):
 
 ```ts
-import { defineCacheRules } from "remix-cache";
+import { defineCacheRules } from "remix-cloudflare-cache";
 
 export const rules = defineCacheRules<Env, Props>(
   [

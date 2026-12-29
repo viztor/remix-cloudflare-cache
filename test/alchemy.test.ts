@@ -17,7 +17,7 @@ import {
   withAlchemyRemixCache,
 } from "../src/alchemy.ts";
 
-test("remix-cache/alchemy enforces verified Alchemy Worker, Website.Vite, and R2 cache invariants", () => {
+test("remix-cloudflare-cache/alchemy enforces verified Alchemy Worker, Website.Vite, and R2 cache invariants", () => {
   const fragment = createAlchemyCacheConfig();
   assert.equal(fragment.cache.enabled, false);
   assert.equal(fragment.cache.crossVersionCache, true);
@@ -161,7 +161,7 @@ test("remix-cache/alchemy enforces verified Alchemy Worker, Website.Vite, and R2
   );
 });
 
-test("remix-cache/alchemy Vite bridge activates ONLY under Alchemy builds by default", async () => {
+test("remix-cloudflare-cache/alchemy Vite bridge activates ONLY under Alchemy builds by default", async () => {
   const prev = process.env[ALCHEMY_CLOUDFLARE_VITE_INJECTED_ENV];
   try {
     // 1. Plain Vite / cf build (env unset): plugin is a complete no-op

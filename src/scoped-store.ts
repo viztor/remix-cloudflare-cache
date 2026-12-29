@@ -2,7 +2,7 @@
  * Per-User, Per-Tenant, and Per-Segment Scoped API Response Store
  * (`scoped-store.ts`).
  *
- * Extracted from `rules.ts` onto `remix-cache/cloudflare` so the runtime-agnostic
+ * Extracted from `rules.ts` onto `remix-cloudflare-cache/cloudflare` so the runtime-agnostic
  * rule engine stays zero-R2 and zero-Cache-API, while every scoped storage
  * sub-module (`enabled`, `l2`, `storage`, `coalesce`, `tagManifest`) is
  * independently pluggable and `false`-disable-able.

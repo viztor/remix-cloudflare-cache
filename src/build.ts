@@ -1,6 +1,6 @@
 /**
  * Bundler-agnostic build, contract verification, and no-Vite asset precompilation
- * utilities (`remix-cache/build`).
+ * utilities (`remix-cloudflare-cache/build`).
  *
  * Zero Vite dependency — works identically from plain `node --import remix/node-tsx`,
  * Bun, Alchemy (rolldown), `cf` (Vite), or Wrangler (esbuild):
@@ -813,7 +813,7 @@ export type RemixScriptEntryLike = {
 
 /**
  * Structural subset of Remix 3's `createAssetServer()` from `"remix/assets"`.
- * Keeps `remix-cache/build` free of a hard dependency on `"remix"`.
+ * Keeps `remix-cloudflare-cache/build` free of a hard dependency on `"remix"`.
  */
 export type RemixAssetServerLike = {
   getAssets(): Promise<readonly RemixAssetEntryLike[]>;

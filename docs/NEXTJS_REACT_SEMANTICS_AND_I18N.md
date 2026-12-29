@@ -1,5 +1,5 @@
 ---
-tags: [remix-cache, guide]
+tags: [remix-cloudflare-cache, guide]
 status: note
 ---
 
@@ -16,7 +16,7 @@ In React 19 Server Components (`ReactCacheImpl.js`):
 - `React.cache(fn)` stores results in a per-render trie rooted by function identity: **`WeakMap`** for object/function arguments and **`Map`** for primitive arguments (`string | number | boolean | symbol | null | undefined`).
 - `cacheSignal()` returns an `AbortSignal` tied to the current server render that aborts automatically when the render completes or fails (and returns `null` outside a render scope).
 
-In `remix-cache`:
+In `remix-cloudflare-cache`:
 
 - **`requestCache(fn)`** implements the exact same `WeakMap` + `Map` trie inside `AsyncLocalStorage` (`runWithCacheContext`), plus Vinext's resilience improvement: rejected async promises clear their leaf slot so a transient failure does not poison retries within the same request.
 - **`cacheSignal()`** returns the active request scope's `AbortSignal` (or `null` outside `runWithCacheContext`) and automatically aborts when the owned `runWithCacheContext` scope settles, allowing dangling fetches or timers to cancel immediately.
@@ -43,7 +43,7 @@ In Next.js (`cache-life.ts` + `use-cache-wrapper.ts`), when a nested `"use cache
   - `outer.expire = Math.min(outer.expire, inner.expire)`
   - `outer.stale = Math.min(outer.stale, inner.stale)`
 
-In `remix-cache`:
+In `remix-cloudflare-cache`:
 
 - Calling `cacheLife("seconds")` or invoking a nested `cachedLoader({ life: "seconds", ... })` inside a 1-hour HTML or API route automatically tightens the enclosing response's `CDN-Cache-Control` and R2 `freshSec`/`staleSec` via `clampEdgePolicyByCacheLife(...)`.
 - Propagation happens on **both cache HITs and cache MISSes** (just like Next.js's `propagateCacheEntryMetadata`), so a page containing a 1-second spot-price widget never gets mistakenly cached at the edge for 1 hour.
@@ -72,7 +72,7 @@ Next.js 16 cleanly separates **user-facing Server Actions** (where the submittin
 
 Cloudflare Workers Cache enforces an account-wide purge rate limit (5 requests/min). Firing a separate `ctx.cache.purge()` per call inside a mutation quickly hits `429` AND risks a subtle race if the edge purges before the durable data store updates.
 
-`remix-cache` enforces Next.js / Vinext's exact two-phase order:
+`remix-cloudflare-cache` enforces Next.js / Vinext's exact two-phase order:
 
 1. **Update durable store FIRST**: `updateTag` / `revalidateTag` / `revalidatePath` immediately update isolate L1, mark `pendingRevalidatedTags` for same-request read-your-own-writes, and write durable R2 tag markers (`tags/v1/<tag>.json`). The compacted `_snapshot/manifest.json` is an optimization: if it is disabled or its write fails, cold isolates detect per-tag markers via `list()` when available and fall back to reading the per-tag markers directly.
 2. **Drain & batch edge purges at Action exit**: Inside `createServerAction()` / `runWithActionContext()`, multiple `updateTag()` + `revalidatePath()` calls defer their edge invalidations and flush once via `drainPendingRevalidations()`:
@@ -83,7 +83,7 @@ Cloudflare Workers Cache enforces an account-wide purge rate limit (5 requests/m
 
 ## 4. How `revalidatePath` Works in O(1) — With or Without i18n
 
-Scanning an R2 bucket (`bucket.list()`) to find every cached URL under `/co` is slow, expensive, and non-atomic. Next.js solves this in O(1) via **implicit tags** (`_N_T_...`). `remix-cache` implements the same mechanism with ASCII-safe `_rt:...` tags (valid in Cloudflare `Cache-Tag` headers even for CJK URLs like `/co/星光`):
+Scanning an R2 bucket (`bucket.list()`) to find every cached URL under `/co` is slow, expensive, and non-atomic. Next.js solves this in O(1) via **implicit tags** (`_N_T_...`). `remix-cloudflare-cache` implements the same mechanism with ASCII-safe `_rt:...` tags (valid in Cloudflare `Cache-Tag` headers even for CJK URLs like `/co/星光`):
 
 When `implicitPathTags: true` is enabled, rendering `/zh/products/acme` (matched by `/products/:slug`, active locale `zh`) automatically stamps:
 
@@ -128,7 +128,7 @@ For single-locale apps (no `i18n` configured), zero locale tags are emitted — 
 
 ---
 
-## 5. Remix 3 i18n Ecosystem: Why `remix-cache/i18n` + Paraglide JS (Not `remix-i18next`)
+## 5. Remix 3 i18n Ecosystem: Why `remix-cloudflare-cache/i18n` + Paraglide JS (Not `remix-i18next`)
 
 If you are building on **Remix 3** (`remix` / `@remix-run/fetch-router`):
 
@@ -136,6 +136,6 @@ If you are building on **Remix 3** (`remix` / `@remix-run/fetch-router`):
 2. **Paraglide JS (`@inlang/paraglide-js`) excels at messages, not Remix 3 cache-aware routing**: Paraglide compiles each locale into tree-shaken static JS functions (`m.hero_title({}, { locale })`) with zero runtime JSON parsing — ideal for Cloudflare Workers CPU budgets. However, Paraglide does not own Remix 3 `fetch-router` prefix stripping, partial `translatedPaths` 301 canonicalization, cache-key variant extraction, or O(1) `revalidatePath` locale tagging.
 3. **Recommended split**:
    - **Translations/messages**: `@inlang/paraglide-js` (compile-time, zero runtime overhead) or `i18next` if you need dynamic runtime ICU catalogs.
-   - **URL routing + cache keying + `hreflang` + prerender expansion**: optional **`remix-cache/i18n`** (`createI18nRouter`), which is ~300 lines with zero dependencies, stays 100% optional for single-locale apps, and plugs straight into `defineCacheRules`, `createCloudflareRemixApp`, `revalidatePath`, and `prerenderStaticRoutes`.
+   - **URL routing + cache keying + `hreflang` + prerender expansion**: optional **`remix-cloudflare-cache/i18n`** (`createI18nRouter`), which is ~300 lines with zero dependencies, stays 100% optional for single-locale apps, and plugs straight into `defineCacheRules`, `createCloudflareRemixApp`, `revalidatePath`, and `prerenderStaticRoutes`.
 
 See runnable [Example 08](../examples/08-server-actions-revalidate-path-i18n.ts) for a complete end-to-end walkthrough.

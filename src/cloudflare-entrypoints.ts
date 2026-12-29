@@ -8,7 +8,7 @@
  *
  * ```ts
  * import { WorkerEntrypoint } from "cloudflare:workers";
- * import { createCloudflareEntrypoints } from "remix-cache/cloudflare";
+ * import { createCloudflareEntrypoints } from "remix-cloudflare-cache/cloudflare";
  *
  * // 2-lane default (`default` + `EdgeCache`, with `ctx.props` lane/version/cohort isolation)
  * export const { EdgeCache } = createCloudflareEntrypoints(
@@ -24,7 +24,7 @@
  * `Cache-Control: private, no-store` before Workers Caching can cache it.
  *
  * Note: `WorkerEntrypointBase` is passed by the caller rather than imported
- * from `"cloudflare:workers"` here so `remix-cache` stays 100% runnable in
+ * from `"cloudflare:workers"` here so `remix-cloudflare-cache` stays 100% runnable in
  * pure Node / Bun tests without Miniflare.
  */
 

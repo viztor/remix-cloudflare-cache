@@ -178,7 +178,7 @@ function toNonNegativeInt(value: unknown): number {
  *
  * ```ts
  * import { DurableObject } from "cloudflare:workers";
- * import { createScopeEpochDurableObject } from "remix-cache/cloudflare";
+ * import { createScopeEpochDurableObject } from "remix-cloudflare-cache/cloudflare";
  *
  * export const ScopeEpochDO = createScopeEpochDurableObject(DurableObject);
  * ```

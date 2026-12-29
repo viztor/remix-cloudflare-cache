@@ -1,5 +1,5 @@
 /**
- * `remix-cache/cloudflare` — Cloudflare Workers 11-mechanism runtime adapter
+ * `remix-cloudflare-cache/cloudflare` — Cloudflare Workers 11-mechanism runtime adapter
  * for Remix 3.
  *
  * Covers every Cloudflare Workers caching surface in one cohesive package:

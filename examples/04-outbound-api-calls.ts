@@ -13,7 +13,7 @@ import {
   cachedFetchJson,
   cachedFetchWithMeta,
   createCachedApiClient,
-} from "remix-cache/fetch";
+} from "remix-cloudflare-cache/fetch";
 
 export function createOutboundApiExamples(fetchImpl?: typeof fetch) {
   // 1. Public POST query with tiered L1 -> L2 -> L3 R2 + stale-if-error

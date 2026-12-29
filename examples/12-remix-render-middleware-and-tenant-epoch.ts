@@ -11,8 +11,8 @@
  * 4. `createTenantEpochClient(env.TENANT_EPOCH)` — request-deduped DO reads + same-request ALS RYOW after `bumpEpoch()`.
  */
 
-import { getVerifiedScope } from "remix-cache";
-import { withCfRemixCache } from "remix-cache/cf";
+import { getVerifiedScope } from "remix-cloudflare-cache";
+import { withCfRemixCache } from "remix-cloudflare-cache/cf";
 import {
   createCloudflareRemixApp,
   createRemixCacheMiddleware,
@@ -23,7 +23,7 @@ import {
   type R2BucketLike,
   type TenantEpochNamespaceLike,
   type WorkerEntrypointConstructorLike,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 
 export type SaaSEnv = {
   CACHE: R2BucketLike;

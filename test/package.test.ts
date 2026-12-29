@@ -35,7 +35,7 @@ test(
         JSON.stringify({
           private: true,
           type: "module",
-          dependencies: { "remix-cache": "file:cache.tgz" },
+          dependencies: { [manifest.name]: "file:cache.tgz" },
         })
       );
       run("pnpm", [
@@ -46,10 +46,13 @@ test(
       ]);
       const packed = JSON.parse(
         await readFile(
-          join(cwd, "node_modules/remix-cache/package.json"),
+          join(cwd, "node_modules", manifest.name, "package.json"),
           "utf8"
         )
       );
+      assert.equal(packed.name, manifest.name);
+      assert.equal(packed.main, packed.exports["."]);
+      assert.equal(packed.types, "./dist/index.d.ts");
       assert.deepEqual(packed.dependencies ?? {}, {});
       assert.deepEqual(
         packed.exports,
@@ -62,14 +65,14 @@ test(
       );
       const imports = Object.keys(packed.exports)
         .filter((key) => key !== "./navigation")
-        .map((key) => `import "remix-cache${key.slice(1)}";`)
+        .map((key) => `import "${manifest.name}${key.slice(1)}";`)
         .join("\n");
       await writeFile(
         join(cwd, "consumer.ts"),
         `${imports}
-    import { remixCache, runWithCacheContext, getCollectedTags } from "remix-cache";
-    import { cachedLoader } from "remix-cache/data";
-    import { cachedFetch } from "remix-cache/fetch";
+    import { remixCache, runWithCacheContext, getCollectedTags } from "remix-cloudflare-cache";
+    import { cachedLoader } from "remix-cloudflare-cache/data";
+    import { cachedFetch } from "remix-cloudflare-cache/fetch";
     const load = cachedLoader({ name: "sku", tags: ["stock"] }, async () => 42);
     const n: number = await runWithCacheContext({}, async () => {
       const result = await load();
@@ -99,9 +102,13 @@ test(
       run(process.execPath, ["consumer.ts"]);
       // Copy the published examples out of node_modules, the same way an app would.
       const modules = join(cwd, "node_modules");
-      await cp(join(modules, "remix-cache/examples"), join(cwd, "examples"), {
-        recursive: true,
-      });
+      await cp(
+        join(modules, manifest.name, "examples"),
+        join(cwd, "examples"),
+        {
+          recursive: true,
+        }
+      );
       const examples = (await readdir(join(cwd, "examples"))).filter((file) =>
         file.endsWith(".ts")
       );
@@ -134,8 +141,8 @@ test(
         join(cwd, "router.ts"),
         `
     import { createRouter } from "remix/router";
-    import { remixCache } from "remix-cache";
-    import { resolveNavigationHref } from "remix-cache/navigation";
+    import { remixCache } from "remix-cloudflare-cache";
+    import { resolveNavigationHref } from "remix-cloudflare-cache/navigation";
     const router = createRouter({ middleware: [remixCache({})] });
     router.get("/home", ({ cache }) => {
       cache.tag("home");

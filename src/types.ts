@@ -1,5 +1,5 @@
 /**
- * Structural runtime and Cloudflare caching types for `remix-cache`.
+ * Structural runtime and Cloudflare caching types for `remix-cloudflare-cache`.
  *
  * Kept strictly structural (no direct imports from `cloudflare:workers` or
  * `@cloudflare/workers-types`) so the library runs identically in Cloudflare

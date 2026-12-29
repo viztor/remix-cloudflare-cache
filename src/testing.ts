@@ -1,5 +1,5 @@
 /**
- * Reusable zero-dependency in-memory Cloudflare test doubles (`remix-cache/testing`).
+ * Reusable zero-dependency in-memory Cloudflare test doubles (`remix-cloudflare-cache/testing`).
  *
  * Lets any Remix 3 project unit-test all 11 caching layers (`R2`, `Cache API`,
  * `KV`, `ASSETS`, `D1 withSession`, `waitUntil`, `ScopeEpochDO`, and Workers Cache

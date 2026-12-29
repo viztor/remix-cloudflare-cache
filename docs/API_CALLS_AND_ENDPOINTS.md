@@ -1,11 +1,11 @@
 ---
-tags: [remix-cache, runbook]
+tags: [remix-cloudflare-cache, runbook]
 status: note
 ---
 
 # Practical Usage Guide: API Calls, Inbound APIs, Workers Cache, Static Assets & Cloudflare Headers
 
-This guide shows how to use every `remix-cache` and `remix-cache/cloudflare` primitive in a Remix 3 + Cloudflare Workers application. For the architectural theory and platform differences behind each layer, read [CLOUDFLARE_CACHING_DEEP_DIVE.md](./CLOUDFLARE_CACHING_DEEP_DIVE.md).
+This guide shows how to use every `remix-cloudflare-cache` and `remix-cloudflare-cache/cloudflare` primitive in a Remix 3 + Cloudflare Workers application. For the architectural theory and platform differences behind each layer, read [CLOUDFLARE_CACHING_DEEP_DIVE.md](./CLOUDFLARE_CACHING_DEEP_DIVE.md).
 
 ---
 
@@ -18,8 +18,8 @@ When your Remix loaders or actions call external HTTP APIs (partner registries, 
 The tiered client combines concurrent reads in one request, then checks isolate memory, the Cache API, and R2 (`fetch/v1/<hash>.bin`). Each R2 object contains a length-prefixed metadata block and the original bytes. Set `storage: false` to skip durable reads and writes. A cached result can cover a `5xx`, `429`, or network failure within `staleIfErrorMs` unless it has been purged.
 
 ```ts
-import { revalidateTag } from "remix-cache";
-import { createCachedApiClient } from "remix-cache/fetch";
+import { revalidateTag } from "remix-cloudflare-cache";
+import { createCachedApiClient } from "remix-cloudflare-cache/fetch";
 
 export const registryApi = createCachedApiClient({
   baseUrl: "https://api.registry-partner.example/v1",
@@ -68,7 +68,7 @@ export async function onRegistryWebhook(code: string) {
 Best for **unauthenticated public `GET`/`HEAD` APIs** where you want Cloudflare's Zone Edge + Tiered Cache with **zero R2 operations**:
 
 ```ts
-import { cachedFetchJson } from "remix-cache/cloudflare";
+import { cachedFetchJson } from "remix-cloudflare-cache/cloudflare";
 
 export async function fetchPublicExchangeRates() {
   return cachedFetchJson<{ rates: Record<string, number> }>(
@@ -95,7 +95,7 @@ export async function fetchPublicExchangeRates() {
 Use this for public short-lived queries when per-PoP misses are acceptable and durable writes would add little value:
 
 ```ts
-import { cachedFetchWithMeta } from "remix-cache/cloudflare";
+import { cachedFetchWithMeta } from "remix-cloudflare-cache/cloudflare";
 
 const { response, cacheStatus, ageSec } = await cachedFetchWithMeta(
   "https://search.internal.example/query",
@@ -118,7 +118,7 @@ const { response, cacheStatus, ageSec } = await cachedFetchWithMeta(
 Always hits the upstream across requests. Identical public reads can deduplicate within a render. The authenticated request below goes directly to the upstream on every call:
 
 ```ts
-import { cachedFetchJson } from "remix-cache/cloudflare";
+import { cachedFetchJson } from "remix-cloudflare-cache/cloudflare";
 
 const liveBalance = await cachedFetchJson("https://api.stripe.com/v1/balance", {
   strategy: "no-store",
@@ -135,7 +135,7 @@ Keep public machine endpoints (`/api/search`, `/badge/*.svg`, `/sitemap.xml`, `/
 1. **Lean API Router (Skip HTML/Session Middleware)**: Mount stateless public endpoints on a dedicated Remix 3 sub-router so API requests never run `localeMiddleware`, `formData`, `session`, `loadUser`, or `render`:
 
    ```ts
-   import { jsonResponse, withApiCache } from "remix-cache";
+   import { jsonResponse, withApiCache } from "remix-cloudflare-cache";
    import { createRouter } from "remix/router";
 
    export const publicApiRouter = createRouter({
@@ -252,12 +252,12 @@ export default defineConfig({
 
 ```ts
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { runWithCacheContext } from "remix-cache";
+import { runWithCacheContext } from "remix-cloudflare-cache";
 import {
   createCloudflareRemixGateway,
   serveApiWithStore,
   serveHtmlWithStore,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 
 export class PageCache extends WorkerEntrypoint<Env, Props> {
   override async fetch(request: Request): Promise<Response> {
@@ -331,7 +331,7 @@ import {
   buildCloudflareCacheHeaders,
   CACHE_HEADER_PRESETS,
   stampCacheHeaders,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 
 // 1. Public HTML page: browser always revalidates; edge caches 1h + 24h SWR + 24h SIE
 const htmlHeaders = buildCloudflareCacheHeaders(
@@ -364,7 +364,7 @@ const cfOnlyRes = stampCacheHeaders(
 Use a logical key that identifies the entire public representation. If the image depends on a request header such as `Accept`, include its value in the key and declare `keyHeaders: ["accept"]`. The store refuses unkeyed variants other than `Accept-Encoding`, `206`, `Vary: *`, cookie-setting responses and private or uncacheable directives.
 
 ```ts
-import { createWorkersCacheApiStore } from "remix-cache/cloudflare";
+import { createWorkersCacheApiStore } from "remix-cloudflare-cache/cloudflare";
 
 const ogImageCache = createWorkersCacheApiStore({
   cacheName: "og-images",
@@ -391,7 +391,7 @@ export async function handleOgImage(request: Request, slug: string) {
    import {
      DEFAULT_STATIC_HEADERS_RULES,
      generateStaticHeadersFile,
-   } from "remix-cache/prerender";
+   } from "remix-cloudflare-cache/prerender";
 
    await writeFile(
      "public/_headers",
@@ -410,7 +410,7 @@ export async function handleOgImage(request: Request, slug: string) {
    import {
      CACHE_HEADER_PRESETS,
      serveStaticAsset,
-   } from "remix-cache/cloudflare";
+   } from "remix-cloudflare-cache/cloudflare";
 
    const staticHit = await serveStaticAsset(env.ASSETS, request, {
      assetPath: `/__prerender/${surface}/${locale}/guides.html`,
@@ -433,7 +433,11 @@ export async function handleOgImage(request: Request, slug: string) {
 HTML pages and API routes share the exact same Layer 1 and Layer 2 loaders:
 
 ```ts
-import { cachedLoader, requestCache, revalidateTag } from "remix-cache";
+import {
+  cachedLoader,
+  requestCache,
+  revalidateTag,
+} from "remix-cloudflare-cache";
 
 // Layer 1: React-style per-request deduplication (resets every HTTP request)
 export const getDb = requestCache((env: Env) => drizzle(env.DB));

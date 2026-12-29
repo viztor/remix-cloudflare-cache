@@ -1,5 +1,5 @@
 /**
- * `remix-cache` — Runtime-agnostic caching core for Remix 3.
+ * `remix-cloudflare-cache` — Runtime-agnostic caching core for Remix 3.
  *
  * Framework & runtime primitives (zero vendor lock-in):
  * - **Layer 1 (`requestCache`)**: React 19-style per-request `WeakMap`+`Map` memo trie + `cacheSignal()`
@@ -13,11 +13,11 @@
  *   `notifyDownstreamRevalidation`, `verifyRevalidationWebhook`, `createIsolateLruCache`
  *
  * Platform adapters live on dedicated subpaths:
- * - `remix-cache/cloudflare` — Cloudflare Workers 11-mechanism runtime adapter & `createCloudflareRemixApp`
- * - `remix-cache/cloudflare/config` — Alchemy, `cf`, and Wrangler safe config builders
- * - `remix-cache/i18n` — Optional lightweight route i18n helper for Remix 3
- * - `remix-cache/prerender` — Build-time Tier 1 static HTML & `_headers` generator
- * - `remix-cache/testing` — In-memory Cloudflare mocks for `node:test` / Vitest
+ * - `remix-cloudflare-cache/cloudflare` — Cloudflare Workers 11-mechanism runtime adapter & `createCloudflareRemixApp`
+ * - `remix-cloudflare-cache/cloudflare/config` — Alchemy, `cf`, and Wrangler safe config builders
+ * - `remix-cloudflare-cache/i18n` — Optional lightweight route i18n helper for Remix 3
+ * - `remix-cloudflare-cache/prerender` — Build-time Tier 1 static HTML & `_headers` generator
+ * - `remix-cloudflare-cache/testing` — In-memory Cloudflare mocks for `node:test` / Vitest
  */
 
 export {

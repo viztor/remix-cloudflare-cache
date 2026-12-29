@@ -1,25 +1,30 @@
 ---
-tags: [remix-cache, moc]
+tags: [remix-cloudflare-cache, moc]
 status: note
 ---
 
-# `remix-cache`
+# `remix-cloudflare-cache`
 
-Cache server-side data, outbound HTTP requests, and Remix 3 responses. Start with request-local memoization or a bounded process cache. Add a shared Cache API or durable object store when reuse across isolates justifies the extra operations.
+Cache Remix 3 responses, data loaders and outbound HTTP requests on Cloudflare Workers. Start with request-local memoization or a bounded in-memory cache. Add the Workers Cache API for reuse at one location, or R2 for durable storage across locations. The data and HTTP helpers also run on Node.
 
 ## Install and run
 
-Install the compiled ESM package and TypeScript declarations from the [GitHub release](https://github.com/viztor/remix-cache/releases/tag/v0.3.0):
+Install the compiled ESM package and TypeScript declarations from npm:
 
 ```sh
-pnpm add https://github.com/viztor/remix-cache/releases/download/v0.3.0/remix-cache-0.3.0.tgz
+npm install remix-cloudflare-cache
+# or
+pnpm add remix-cloudflare-cache
 ```
 
-Use Node 22.18+ or a Workers runtime with `node:async_hooks` enabled for server code. No runtime dependencies are required for data and HTTP caching. Install Remix 3 for the router and `remix-cache/navigation`. Browser code should import `remix-cache/client`.
+> [!important] Migrating from the 0.3.0 GitHub archive
+> Replace the old dependency and change the import prefix from `remix-cache` to `remix-cloudflare-cache`. For example, `remix-cache/cloudflare` becomes `remix-cloudflare-cache/cloudflare`. The npm package named `remix-cache` is a different project.
+
+Use Node 22.18+ or a Workers runtime with `node:async_hooks` enabled for server code. No runtime dependencies are required for data and HTTP caching. Install Remix 3 for the router and `remix-cloudflare-cache/navigation`. Browser code should import `remix-cloudflare-cache/client`.
 
 ```ts
-import { runWithCacheContext } from "remix-cache";
-import { cachedLoader } from "remix-cache/data";
+import { runWithCacheContext } from "remix-cloudflare-cache";
+import { cachedLoader } from "remix-cloudflare-cache/data";
 
 const catalog = new Map([["A1", "Canvas"]]);
 const getItem = cachedLoader(
@@ -49,7 +54,7 @@ Create the loader once and enter a fresh context per incoming request. On Worker
 | --- | --- | --- |
 | Repeated session reads | `requestCache(fn)` or `cachedLoader({ scope: "private", ... }, fn)` | Request memory only. Private loaders also prevent a shared outer render. |
 | Public catalog or computed data | `cachedLoader` or `cached` with `l2: false, storage: false` | Bounded process memory. Each cold isolate loads its own copy. |
-| Public upstream API | `cachedFetch` from `remix-cache/fetch` | Defaults to tiered reads. Set `storage: false` for high-cardinality or short-lived responses. |
+| Public upstream API | `cachedFetch` from `remix-cloudflare-cache/fetch` | Defaults to tiered reads. Set `storage: false` for high-cardinality or short-lived responses. |
 | Local shared HTTP query | `strategy: "workers-cache-api"` | One PoP; no durable copy. Supply a key that covers all variants. |
 | Authenticated API responses | `serveScopedApiWithStore` after identity verification | Partitioned by verified scope. See [[DYNAMIC_KEYING_AND_USER_RULES]]. |
 
@@ -83,24 +88,24 @@ For a focused run, use `pnpm exec vp test run test/portable-cache.test.ts`. `pnp
 
 | Import Specifier | Purpose |
 | --- | --- |
-| `remix-cache/data` | `cachedLoader`, `cached`, `readDataCache`, key invalidation and memory stats |
-| `remix-cache/fetch` | `cachedFetch`, `cachedFetchWithMeta`, `cachedFetchJson` and `createCachedApiClient` |
-| `remix-cache` | Runtime-agnostic Remix 3 core (`requestCache`, `cacheSignal`, `cached`, `cachedLoader`, `noStore`, `remixCache`, `cache`, `createCacheContext`, `runWithCacheRuntime`, `markCacheStreamError`, `createFrameCacheKey`, `createFrameSeed`, `seedFrameData`, `resolveFrameData`, `prefetchFrames`, `createCookieEpochManager`, `createCloudflareZonePurgeAdapter`, `createWorkersCachePurgeAdapter`, `ByteBoundedLruCache`, `SingleflightGroup`, `installScopedFetchGate`, `cacheTag`, `cacheLife`, `createServerAction`, `updateTag`, `revalidateTag`, `revalidatePath`, `refresh`, `defineCacheRules`, `getVerifiedScope`, `buildScopeEdgeTag`, `rotateUserCacheEpoch`, `createSignedUserEpoch`, `verifySignedUserEpoch`, `readVerifiedUserEpochOrNull`, `invalidateScope`, `jsonResponse`, `withApiCache`, `withCorsApiCache`, `withConditionalEtag`, `createIsolateLruCache`) |
-| `remix-cache/cloudflare` | Cloudflare Workers 11-mechanism runtime adapter (`createCloudflareRemixApp`, `createRemixCacheMiddleware`, `remixCache`, `cache`, `createCacheContext`, `runWithCacheRuntime`, `markCacheStreamError`, `noStore`, `createFrameCacheKey`, `createFrameSeed`, `seedFrameData`, `resolveFrameData`, `prefetchFrames`, `createCookieEpochManager`, `createCloudflareZonePurgeAdapter`, `createWorkersCachePurgeAdapter`, `ByteBoundedLruCache`, `SingleflightGroup`, `installScopedFetchGate`, `createEdgeFrameResolver`, `createCloudflareEntrypoints`, `createEntrypointResolvers`, `enforceFailClosedEdgeHeaders`, `createCloudflareRemixGateway`, `buildCanonicalCacheUrl`, `detectRemixRepresentation`, `readRemixFrameTarget`, `stripAuthHeadersForSharedEdge`, `servePprHtml`, `createCacheDiagnosticsHandler`, `serveHtmlWithStore`, `serveApiWithStore`, `serveScopedApiWithStore`, `cachedFetch`, `createCachedApiClient`, `buildCloudflareCacheHeaders`, `createWorkersCacheApiStore`, `serveStaticAsset`, `createKvTieredCache`, `openD1ReadSession`, `buildAiGatewayHeaders`, `createServiceBindingClient`, `createCachedRpcMethod`) |
-| `remix-cache/cloudflare/config` | Schema-verified config builders (`resolveCloudflareCacheConfig`, `createCfCacheConfig`, `createWranglerCacheConfig`) enforcing top-level `cache: { enabled: false, crossVersionCache: true }`, 2-lane `EdgeCache` default (3-lane `PageCache`/`DataCache` opt-in), `REMIX_CACHE_ENV` preview isolation, and Static Assets `runWorkerFirst: false` / `["/__prerender/*"]` |
-| `remix-cache/alchemy` | Optional Alchemy (`@alchemy.run/cloudflare`) deploy & Vite adapter (`withAlchemyRemixCache`, `createAlchemyRemixSite`, `createAlchemyRemixWorker`, `createAlchemyCacheBucketProps`, `remixCacheAlchemyVite`, `alchemyPitlaneManifestPlugin`) — kept out of `remix-cache/vite` so regular Vite/`cf` users never load Alchemy code |
-| `remix-cache/cf` | Deploy & local-dev adapter for Cloudflare's `cf` CLI (`defineCfRemixCacheConfig`, `withCfRemixCache`) — drop-in wrapper for `cloudflare.config.ts` with automatic `({ isPreview, mode })` preview cache isolation |
-| `remix-cache/client` | Browser-safe (zero `node:*` imports) Pattern B static `<Frame>` helpers (`buildStaticFrameUrl`, `createStaticFrameResolver`, `createStaticFramePrefetch`) for asset-first CDN `/_frames/<target>/*` switching with 100% vanilla `<a>` markup |
-| `remix-cache/build` | Bundler-agnostic build & contract helpers (zero Vite dependency): `verifyWorkerModuleExports`, `auditWorkerBundleExports`, `auditClientEntries`, `auditStaticAssetsBudget`, `precompileRemixAssets` (for no-Vite `remix/assets`), and `prerenderStaticRoutes` |
-| `remix-cache/vite` | Thin optional Vite plugin (`remixCacheVite`) for `cf dev`/`cf build` and `@cloudflare/vite-plugin`: AST `writeBundle` entrypoint gate, dev-mode client hydration watch, optional virtual Worker entry, and post-bundle / post-`buildApp` prerender |
-| `remix-cache/i18n` | Optional zero-dependency Remix 3 route i18n helper (`createI18nRouter`) plugging directly into `defineCacheRules`, `revalidatePath`, `hreflang`, and `prerenderStaticRoutes` |
-| `remix-cache/navigation` | Optional zero-client-JS `<Link>` and `<Form>` helpers directly over vanilla `remix/routes` (`Route` objects or plain URL strings) with sensible `data-rmx-*` defaults, `_method` overrides, and GET query-to-hidden-input safety |
-| `remix-cache/prerender` | Build-time Tier 1 static HTML prerender runner (`prerenderStaticRoutes`), Cloudflare static-asset budget guard (`auditStaticAssetsBudget`), and `public/_headers` generator (`generateStaticHeadersFile`) |
-| `remix-cache/testing` | Zero-dependency in-memory Cloudflare test doubles (`createMockWorkerEntrypointBase`, `createMockWorkersCacheRuntime`, `createMockR2Bucket`, `createMockCacheApi`, `createMockKvNamespace`, `createMockAssets`, `createMockD1Database`, `createMockEdgeInvalidators`, `createWaitUntilCollector`) |
+| `remix-cloudflare-cache/data` | `cachedLoader`, `cached`, `readDataCache`, key invalidation and memory stats |
+| `remix-cloudflare-cache/fetch` | `cachedFetch`, `cachedFetchWithMeta`, `cachedFetchJson` and `createCachedApiClient` |
+| `remix-cloudflare-cache` | Runtime-agnostic Remix 3 core (`requestCache`, `cacheSignal`, `cached`, `cachedLoader`, `noStore`, `remixCache`, `cache`, `createCacheContext`, `runWithCacheRuntime`, `markCacheStreamError`, `createFrameCacheKey`, `createFrameSeed`, `seedFrameData`, `resolveFrameData`, `prefetchFrames`, `createCookieEpochManager`, `createCloudflareZonePurgeAdapter`, `createWorkersCachePurgeAdapter`, `ByteBoundedLruCache`, `SingleflightGroup`, `installScopedFetchGate`, `cacheTag`, `cacheLife`, `createServerAction`, `updateTag`, `revalidateTag`, `revalidatePath`, `refresh`, `defineCacheRules`, `getVerifiedScope`, `buildScopeEdgeTag`, `rotateUserCacheEpoch`, `createSignedUserEpoch`, `verifySignedUserEpoch`, `readVerifiedUserEpochOrNull`, `invalidateScope`, `jsonResponse`, `withApiCache`, `withCorsApiCache`, `withConditionalEtag`, `createIsolateLruCache`) |
+| `remix-cloudflare-cache/cloudflare` | Cloudflare Workers 11-mechanism runtime adapter (`createCloudflareRemixApp`, `createRemixCacheMiddleware`, `remixCache`, `cache`, `createCacheContext`, `runWithCacheRuntime`, `markCacheStreamError`, `noStore`, `createFrameCacheKey`, `createFrameSeed`, `seedFrameData`, `resolveFrameData`, `prefetchFrames`, `createCookieEpochManager`, `createCloudflareZonePurgeAdapter`, `createWorkersCachePurgeAdapter`, `ByteBoundedLruCache`, `SingleflightGroup`, `installScopedFetchGate`, `createEdgeFrameResolver`, `createCloudflareEntrypoints`, `createEntrypointResolvers`, `enforceFailClosedEdgeHeaders`, `createCloudflareRemixGateway`, `buildCanonicalCacheUrl`, `detectRemixRepresentation`, `readRemixFrameTarget`, `stripAuthHeadersForSharedEdge`, `servePprHtml`, `createCacheDiagnosticsHandler`, `serveHtmlWithStore`, `serveApiWithStore`, `serveScopedApiWithStore`, `cachedFetch`, `createCachedApiClient`, `buildCloudflareCacheHeaders`, `createWorkersCacheApiStore`, `serveStaticAsset`, `createKvTieredCache`, `openD1ReadSession`, `buildAiGatewayHeaders`, `createServiceBindingClient`, `createCachedRpcMethod`) |
+| `remix-cloudflare-cache/cloudflare/config` | Schema-verified config builders (`resolveCloudflareCacheConfig`, `createCfCacheConfig`, `createWranglerCacheConfig`) enforcing top-level `cache: { enabled: false, crossVersionCache: true }`, 2-lane `EdgeCache` default (3-lane `PageCache`/`DataCache` opt-in), `REMIX_CACHE_ENV` preview isolation, and Static Assets `runWorkerFirst: false` / `["/__prerender/*"]` |
+| `remix-cloudflare-cache/alchemy` | Optional Alchemy (`@alchemy.run/cloudflare`) deploy & Vite adapter (`withAlchemyRemixCache`, `createAlchemyRemixSite`, `createAlchemyRemixWorker`, `createAlchemyCacheBucketProps`, `remixCacheAlchemyVite`, `alchemyPitlaneManifestPlugin`) — kept out of `remix-cloudflare-cache/vite` so regular Vite/`cf` users never load Alchemy code |
+| `remix-cloudflare-cache/cf` | Deploy & local-dev adapter for Cloudflare's `cf` CLI (`defineCfRemixCacheConfig`, `withCfRemixCache`) — drop-in wrapper for `cloudflare.config.ts` with automatic `({ isPreview, mode })` preview cache isolation |
+| `remix-cloudflare-cache/client` | Browser-safe (zero `node:*` imports) Pattern B static `<Frame>` helpers (`buildStaticFrameUrl`, `createStaticFrameResolver`, `createStaticFramePrefetch`) for asset-first CDN `/_frames/<target>/*` switching with 100% vanilla `<a>` markup |
+| `remix-cloudflare-cache/build` | Bundler-agnostic build & contract helpers (zero Vite dependency): `verifyWorkerModuleExports`, `auditWorkerBundleExports`, `auditClientEntries`, `auditStaticAssetsBudget`, `precompileRemixAssets` (for no-Vite `remix/assets`), and `prerenderStaticRoutes` |
+| `remix-cloudflare-cache/vite` | Thin optional Vite plugin (`remixCacheVite`) for `cf dev`/`cf build` and `@cloudflare/vite-plugin`: AST `writeBundle` entrypoint gate, dev-mode client hydration watch, optional virtual Worker entry, and post-bundle / post-`buildApp` prerender |
+| `remix-cloudflare-cache/i18n` | Optional zero-dependency Remix 3 route i18n helper (`createI18nRouter`) plugging directly into `defineCacheRules`, `revalidatePath`, `hreflang`, and `prerenderStaticRoutes` |
+| `remix-cloudflare-cache/navigation` | Optional zero-client-JS `<Link>` and `<Form>` helpers directly over vanilla `remix/routes` (`Route` objects or plain URL strings) with sensible `data-rmx-*` defaults, `_method` overrides, and GET query-to-hidden-input safety |
+| `remix-cloudflare-cache/prerender` | Build-time Tier 1 static HTML prerender runner (`prerenderStaticRoutes`), Cloudflare static-asset budget guard (`auditStaticAssetsBudget`), and `public/_headers` generator (`generateStaticHeadersFile`) |
+| `remix-cloudflare-cache/testing` | Zero-dependency in-memory Cloudflare test doubles (`createMockWorkerEntrypointBase`, `createMockWorkersCacheRuntime`, `createMockR2Bucket`, `createMockCacheApi`, `createMockKvNamespace`, `createMockAssets`, `createMockD1Database`, `createMockEdgeInvalidators`, `createWaitUntilCollector`) |
 
 ## Modularity, `false`-Disable Toggles & Custom Adapters
 
-Every tier and sub-module in `remix-cache` is backed by a zero-dependency structural interface and can be independently disabled (`false`) or replaced with a custom adapter—without falling back to ambient globals like `globalThis.caches.default` or inherited context bindings.
+Every tier and sub-module in `remix-cloudflare-cache` is backed by a zero-dependency structural interface and can be independently disabled (`false`) or replaced with a custom adapter—without falling back to ambient globals like `globalThis.caches.default` or inherited context bindings.
 
 | Sub-Module | Entry Surfaces | Strict Disable Toggle | Custom Adapter / Structural Contract |
 | --- | --- | --- | --- |
@@ -130,19 +135,19 @@ Every tier and sub-module in `remix-cache` is backed by a zero-dependency struct
 
 Core primitives are decomposed into focused, zero-side-effect leaf modules (`"sideEffects": false`):
 
-- **Runtime-agnostic (`remix-cache`)**: `crypto.ts` (SHA-256, HMAC-SHA256, timing-safe byte compare), `url-match.ts` (Unicode/CJK path & query canonicalization), `cookie-epoch.ts`, `keying.ts`, `l1-lru.ts`, `singleflight.ts`, `fence.ts`, `rules.ts` (pure rule compiler with zero R2 or Cache API imports), `tag-manifest.ts`, `data-cache.ts`, and `remix-middleware.ts`.
-- **Cloudflare Workers (`remix-cache/cloudflare`)**: `r2-store-utils.ts`, `html-store.ts`, `api-store.ts`, `scoped-store.ts`, `workers-cache-api.ts`, `fetch-cache.ts`, `gateway.ts`, and `cloudflare-app.ts`.
+- **Runtime-agnostic (`remix-cloudflare-cache`)**: `crypto.ts` (SHA-256, HMAC-SHA256, timing-safe byte compare), `url-match.ts` (Unicode/CJK path & query canonicalization), `cookie-epoch.ts`, `keying.ts`, `l1-lru.ts`, `singleflight.ts`, `fence.ts`, `rules.ts` (pure rule compiler with zero R2 or Cache API imports), `tag-manifest.ts`, `data-cache.ts`, and `remix-middleware.ts`.
+- **Cloudflare Workers (`remix-cloudflare-cache/cloudflare`)**: `r2-store-utils.ts`, `html-store.ts`, `api-store.ts`, `scoped-store.ts`, `workers-cache-api.ts`, `fetch-cache.ts`, `gateway.ts`, and `cloudflare-app.ts`.
 
 ## Documentation
 
-- **[Next.js 16 + React 19 Semantics, Server Actions & Optional i18n](./docs/NEXTJS_REACT_SEMANTICS_AND_I18N.md)** — Deep source-level breakdown of React 19 `cache()` + `cacheSignal()`, Next.js 16 minimum-wins `cacheLife()` propagation, detached SWR observation scopes, `updateTag()` vs `revalidateTag()` vs `revalidatePath()` vs `refresh()`, action-boundary edge batching, and why `remix-cache/i18n` + Paraglide JS fits Remix 3 better than `remix-i18next`.
+- **[Next.js 16 + React 19 Semantics, Server Actions & Optional i18n](./docs/NEXTJS_REACT_SEMANTICS_AND_I18N.md)** — Deep source-level breakdown of React 19 `cache()` + `cacheSignal()`, Next.js 16 minimum-wins `cacheLife()` propagation, detached SWR observation scopes, `updateTag()` vs `revalidateTag()` vs `revalidatePath()` vs `refresh()`, action-boundary edge batching, and why `remix-cloudflare-cache/i18n` + Paraglide JS fits Remix 3 better than `remix-i18next`.
 - **[Cloudflare Caching Deep Dive (All 11 Mechanisms)](./docs/CLOUDFLARE_CACHING_DEEP_DIVE.md)** — Authoritative comparison of **all 11 Cloudflare Workers caching & read-acceleration mechanisms** across 4 architectural layers: Edge HTTP, Isolate & KV State (including KV Instant), Database & Storage (Hyperdrive, D1 Read Replicas `withSession`, R2 + Smart Tiered Cache), and AI Inference (AI Gateway & Workers AI prompt-prefix cache).
 - **[Dynamic Page Keying & Per-User Cache Rules](./docs/DYNAMIC_KEYING_AND_USER_RULES.md)** — Parameterized route matching (`/co/:slug`, `/badge/:slug.svg`, `/places/*path`), Unicode/CJK normalization, query allowlists, bounded SHA-256 overflow keys, declarative `defineCacheRules()`, and HMAC-hashed **per-user / per-tenant / per-segment** API caching with O(1) `invalidateScope()`.
 - **[Platform Interaction & Multi-Service Mesh](./docs/PLATFORM_INTERACTION.md)** — Connecting static HTML frontends with live/per-user Data APIs, calling external & sibling Cloudflare Workers (Service Bindings vs RPC), exposing cache-safe CORS + `ETag`/304 APIs to external consumers, zero-compute shared storage planes, and HMAC-signed cross-service invalidation relays.
 - **[API Calls & Endpoints Cookbook](./docs/API_CALLS_AND_ENDPOINTS.md)** — Runnable TypeScript patterns for **outbound API calls** (`cachedFetch`, `createCachedApiClient`), **inbound Remix API routes** (`ApiCache`, `withApiCache`, `jsonResponse`), **Workers Cache**, **Cache API**, **Static Assets**, and **O(1) tag invalidation**.
-- **[Build, Prerender & Deploy Guide](./docs/BUILD_AND_DEPLOY.md)** — Build pipeline order, `public/_headers`, Tier 1 prerendering, two-path Alchemy (`remix-cache/alchemy`) + `cf` CLI (`remix-cache/cf`) adapters, static-asset billing rules, and post-deploy verification.
+- **[Build, Prerender & Deploy Guide](./docs/BUILD_AND_DEPLOY.md)** — Build pipeline order, `public/_headers`, Tier 1 prerendering, two-path Alchemy (`remix-cloudflare-cache/alchemy`) + `cf` CLI (`remix-cloudflare-cache/cf`) adapters, static-asset billing rules, and post-deploy verification.
 - **[Architectural Decisions, Evaluated Solutions & Setbacks Log](./docs/ARCHITECTURAL_DECISIONS.md)** — Durable ADRs (`ADR-01`–`ADR-10`), rejected alternatives, Cloudflare cache namespace boundaries (Zone Purge vs Workers Caching vs R2 `tag-manifest`), and verified runtime/bundler setbacks.
-- **[Changelog](./CHANGELOG.md)** — Chronological record of all `remix-cache` milestones and API changes.
+- **[Changelog](./CHANGELOG.md)** — Chronological record of all `remix-cloudflare-cache` milestones and API changes.
 - **[Generated API Reference](./docs/API_REFERENCE.md)** — Symbol index across all 14 entrypoints (`pnpm run docs:build`).
 
 ## Runnable Examples
@@ -176,12 +181,12 @@ import {
   revalidatePath,
   updateTag,
   withApiCache,
-} from "remix-cache";
+} from "remix-cloudflare-cache";
 import {
   createCachedApiClient,
   createCloudflareRemixApp,
-} from "remix-cache/cloudflare";
-import { createI18nRouter } from "remix-cache/i18n";
+} from "remix-cloudflare-cache/cloudflare";
+import { createI18nRouter } from "remix-cloudflare-cache/i18n";
 
 // 1. Optional lightweight route i18n (pairs cleanly with Paraglide JS messages)
 export const i18n = createI18nRouter({

@@ -15,7 +15,7 @@ import {
   requestCache,
   revalidateTag,
   runWithCacheContext,
-} from "remix-cache";
+} from "remix-cloudflare-cache";
 import {
   CACHE_HEADER_PRESETS,
   createCloudflareRemixGateway,
@@ -23,13 +23,13 @@ import {
   serveHtmlWithStore,
   serveScopedApiWithStore,
   stampCacheHeaders,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 import type {
   AssetFetcherLike,
   EdgeInvalidatorMap,
   ExecutionContextLike,
   R2BucketLike,
-} from "remix-cache/cloudflare";
+} from "remix-cloudflare-cache/cloudflare";
 
 export type ExampleEnv = {
   ASSETS?: AssetFetcherLike;

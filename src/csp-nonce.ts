@@ -40,7 +40,7 @@ export type CspSentinel = {
 
 /**
  * Structural bridge to `remix/middleware/csp` (`CspNonce`, `getCspNonce`,
- * `inheritCspNonce`), keeping `remix-cache` decoupled from hard peer imports.
+ * `inheritCspNonce`), keeping `remix-cloudflare-cache` decoupled from hard peer imports.
  */
 export type CspNonceBridge = {
   /** Read the active request nonce (e.g. `getCspNonce(context)`). */

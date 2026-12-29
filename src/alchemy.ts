@@ -1,8 +1,8 @@
 /**
- * `remix-cache/alchemy` — Optional Alchemy (`@alchemy.run/cloudflare`) deploy
+ * `remix-cloudflare-cache/alchemy` — Optional Alchemy (`@alchemy.run/cloudflare`) deploy
  * and Vite build adapter.
  *
- * Kept strictly isolated from `remix-cache/vite` so regular Vite / `cf` /
+ * Kept strictly isolated from `remix-cloudflare-cache/vite` so regular Vite / `cf` /
  * Wrangler users never load Alchemy-specific code.
  *
  * Provides:
@@ -193,7 +193,7 @@ export type AlchemyCacheBucketProps = {
 };
 
 /**
- * Build standard `Cloudflare.R2.Bucket` props for a `remix-cache` R2 response
+ * Build standard `Cloudflare.R2.Bucket` props for a `remix-cloudflare-cache` R2 response
  * and data cache store, including automatic lifecycle expiration of stale keys.
  */
 export function createAlchemyCacheBucketProps(
@@ -276,7 +276,7 @@ export type AlchemyEnhancedEnv<TProps extends AlchemyWorkerPropsLike> =
 
 /**
  * Enhance any Alchemy `Cloudflare.Worker(...)` or `Cloudflare.Website.Vite(...)`
- * props object with `remix-cache` Workers Cache lanes (`default`, `EdgeCache`,
+ * props object with `remix-cloudflare-cache` Workers Cache lanes (`default`, `EdgeCache`,
  * optional `DataCache`), Static Assets prerender shielding, and `nodejs_compat`.
  *
  * Preserves all custom props, bindings, crons, observability, and `adopt(true)`
