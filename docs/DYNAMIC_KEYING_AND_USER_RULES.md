@@ -128,26 +128,27 @@ See [01-cloudflare-worker-full.ts](../examples/01-cloudflare-worker-full.ts) and
 
 `defineCacheRules` supports **six explicit scopes**:
 
-| `scope` | Who Shares an Entry? | Enters Public Workers Cache? | Browser `Cache-Control` | Best For |
+| `scope` | Who Shares an Entry? | Named Workers Cache? | Browser `Cache-Control` | Best For |
 | --- | --- | --- | --- | --- |
 | `"public"` | Anonymous visitors only (auth/cookies bypass to `"private"`) | Yes (`PageCache` / `ApiCache`) | Public / `max-age=0, must-revalidate` | Public HTML pages that change when signed in |
 | `"public-ignore-auth"` | Everyone (including signed-in users) | Yes (`ApiCache` / `PageCache`) | Public | Stateless public endpoints (`/badge/*.svg`, `/sitemap.xml`, `/api/search`) |
-| `"user"` | **One single verified user** (`scoped/v1/user-<hmac>/...`) | **NEVER** (stays inside `handlePrivate` + `serveScopedApiWithStore`) | **Always `private, max-age=0, must-revalidate`** | `/api/me/saved`, `/api/me/recommendations`, user dashboards |
-| `"tenant"` | **All verified members of one org/workspace** (`scoped/v1/tenant-<hmac>/...`) | **NEVER** | **Always `private, max-age=0, must-revalidate`** | `/api/org/:org/metrics`, org-wide reporting APIs |
-| `"segment"` | **Users in one cohort** (`plan:pro`, `role:buyer`, `currency:eur`) | **NEVER** | **Always `private, max-age=0, must-revalidate`** | Tiered pricing, role-specific catalogs |
+| `"user"` | One verified user and epoch | Only `scoped-edge`, partitioned | Private; `no-store` for scoped edge or a private render | `/api/me/saved`, user dashboards |
+| `"tenant"` | Verified members who may see the same result | Only `scoped-edge`, partitioned | Private; `no-store` for scoped edge or a private render | Org-wide reporting |
+| `"segment"` | Verified cohort | Cohort key unless storage stays in the gateway | Private | Plan pricing or regional catalog |
 | `"private"` | Nobody | Never | `private, no-store` | Auth endpoints, mutations, `/api/health`, `/app` |
 
 ### Five Security Invariants Enforced by `serveScopedApiWithStore()`
 
 1. **Authenticate BEFORE caching**: `resolveScope` runs inside your uncached gateway and must verify the session cookie or JWT cryptographically (and check org membership for `"tenant"` routes!). Returning `null` fails closed to `BYPASS` + `private, no-store`.
 2. **Never store raw user IDs, emails, or tokens in cache keys**: `hashScopeIdentifier()` derives `user-<24-hex-hmac-sha256>` using your server `scopeHashSecret` (`SESSION_SECRET`).
-3. **Never route scoped traffic to public Workers Cache**: `rules.toGatewayDecision()` always maps `"user"`, `"tenant"`, and `"segment"` rules to `{ kind: "private" }` so they never touch shared edge caches.
-4. **Never send `public` or `CDN-Cache-Control` to browsers**: `serveScopedApiWithStore()` unconditionally sets `Cache-Control: private, max-age=0, must-revalidate` (or `private, max-age=<N>` if explicitly opted in) and deletes `CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`, and `Cache-Tag` so corporate proxies and CDNs never cache private payloads.
-5. **O(1) Per-User Purge with Zero Edge Quota Spent**: Calling `invalidateScope("user", userId)` writes one timestamp marker (`tags/v1/user%3A<id>.json`) and sets `targets: []`, immediately invalidating **only that user's** cached APIs across L1, PoP Cache API, and R2 without spending any of Cloudflare Workers Cache's 5 req/min account purge quota!
+3. **Separate dispatch keys**: user and tenant rules default to gateway `scoped-cache-api`. `scoped-edge` and edge cohorts strip credentials and carry the verified partition in internal props. Never share a public URL-only key.
+4. **Keep the outward response private**: the scoped store strips shared CDN directives and tags. Storable private responses default to browser revalidation with `Vary: Cookie, Authorization`. `noStore()`, errors and uncacheable renders override any private browser TTL.
+5. **Choose the invalidation boundary**: `invalidateScope("user", userId)` uses an unsalted scope marker. `rules.invalidateScope("user", userId, env)` uses the engine secret when configured. Both default to `targets: []`. Other isolates need a durable marker check or epoch change. Invalidate the named entrypoint separately by its edge tag for a `scoped-edge` response.
 
 ### Choosing `scoped-r2` vs `scoped-cache-api`
 
 - **`storage: "scoped-r2"`**: Best for expensive per-user or per-tenant dashboard aggregations (`/api/org/:org/metrics`, `/api/me/saved`). Globally durable across PoPs, supports SWR and 24h `stale-if-error`.
-- **`storage: "scoped-cache-api"`**: Best for short-TTL cohort/segment APIs (`/api/catalog/pricing`) where you want **zero R2 operations** and PoP-local speed is sufficient.
+- **`storage: "scoped-cache-api"`**: Short-lived PoP-local responses without R2 payload writes. Marker checks can still read a bound bucket. Use a trusted epoch if disabling those checks.
+- **`storage: "private"` with `scope: "user"` or `"tenant"`**: Render the entire response live and reuse just the typed loader or rendered component. `cachedComponent` and `cachedLoader` use the verified identity and effective epoch, including `resolveScopedEpoch` on gateway routes. See [[CACHE_STRATEGY]] and [example 15](../examples/15-component-cache.ts).
 
 See [03-per-user-and-tenant-api-cache.ts](../examples/03-per-user-and-tenant-api-cache.ts) for a complete runnable example with Alice/Bob/Mallory isolation tests.

@@ -121,6 +121,8 @@ export type VerifiedScopeIdentity = {
   /** Optional logical channel inside `ScopeEpochDO` when partitioned beyond `"default"`. */
   readonly channel?: string;
   readonly scopeKey: string;
+  /** Epoch-independent manifest tag supplied by the rule engine for signed scope invalidation. */
+  readonly scopeTag?: string;
   /**
    * Epoch-independent hashed edge tag (e.g. `user-<hmac16>`) stamped on
    * `EdgeCache` `Cache-Tag` (and stripped before leaving `default`) so rare
@@ -130,8 +132,12 @@ export type VerifiedScopeIdentity = {
   readonly edgeTag?: string;
 };
 
+/** Immutable files win by default. SWR uses a dated file only until R2 takes over. */
+export type PrerenderStrategy = "immutable" | "swr";
+
 export type ResponseStoreStatus =
   | "PRERENDER"
+  | "PRERENDER-STALE"
   | "R2-HIT"
   | "R2-STALE"
   | "R2-STALE-ERROR"
@@ -143,9 +149,9 @@ export type ApiCacheMode = "edge-only" | "edge-and-r2" | "bypass";
 /** Default maximum body size buffered into R2 response stores (10 MiB, safe inside 128 MB isolates). */
 export const DEFAULT_MAX_R2_BODY_BYTES = 10 * 1024 * 1024;
 
-/** Payload passed to an optional Queue offload hook on TTL-expired SWR refreshes. */
+/** Payload passed to an optional Queue offload hook on SWR refreshes. */
 export type SwrRevalidateDispatch = {
-  /** R2 object key whose `cachedAt` expired. */
+  /** R2 destination key, including the first refresh of a prerendered document. */
   key: string;
   /** Request URL that triggered the stale read. */
   url: string;

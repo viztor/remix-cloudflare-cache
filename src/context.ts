@@ -80,9 +80,14 @@ export type RequestCacheContextInput = {
   requestToken?: object;
   /** When true, starts a fresh per-request memo trie, tag set, and `cacheLife` bounds even if nested. */
   isolated?: boolean;
+  /** Run loaders, components and cached fetches live, including those with explicit adapters. */
+  valueCacheDisabled?: boolean;
   /** Execution phase (`"render" | "action" | "route-handler"`). Defaults to `"render"`. */
   phase?: RequestExecutionPhase;
-  /** When true, data caches skip reads and regenerate fresh values while still writing them. */
+  /**
+   * Force regeneration instead of serving stored results. Eligible fills still
+   * write through. Deployed snapshots are bypassed for this request, not replaced.
+   */
   isOnDemandRevalidate?: boolean;
   /**
    * When true, `revalidateTag` / `updateTag` / `revalidatePath` defer edge purge
@@ -94,7 +99,7 @@ export type RequestCacheContextInput = {
   abortController?: AbortController;
   /** Optional runtime `env` bindings captured at the Worker boundary for zero-plumbing helpers like `app.createFrameResolver(request)`. */
   runtimeEnv?: unknown;
-  /** Gateway-verified caller scope forwarded via `ctx.props` for `scoped-edge` / cached `<Frame>` handlers. */
+  /** Verified caller scope. Omit to inherit; pass null to clear it. */
   verifiedScope?: VerifiedScopeIdentity | null;
   /** Deploy / build version string folded into synthetic L2 `/__rc/<version>/...` keys. */
   buildVersion?: string | null;
@@ -118,6 +123,7 @@ export type ActiveRequestCacheContext = {
   readonly edgeInvalidators: EdgeInvalidatorMap;
   readonly config: ResolvedCacheConfig;
   readonly requestToken: object;
+  readonly valueCacheDisabled?: boolean;
   readonly requestCacheRoot: WeakMap<object, unknown>;
   readonly collectedTags: Set<string>;
   readonly tagReads: Map<string, Promise<TagManifestEntry | null>>;
@@ -147,6 +153,27 @@ export type ActiveRequestCacheContext = {
 };
 
 const requestCacheAls = new AsyncLocalStorage<ActiveRequestCacheContext>();
+// A binding override is part of the same render. Independent loader observations,
+// detached refreshes and isolated requests start a new chain instead.
+const observationParents = new WeakMap<
+  ActiveRequestCacheContext,
+  ActiveRequestCacheContext
+>();
+
+export function observationRoot(
+  store: ActiveRequestCacheContext
+): ActiveRequestCacheContext {
+  let root = store;
+  for (
+    let parent = observationParents.get(root);
+    parent;
+    parent = observationParents.get(root)
+  ) {
+    root = parent;
+  }
+  return root;
+}
+
 const originBypassRequests = new WeakSet<Request>();
 
 let defaultConfig: ResolvedCacheConfig = resolveCacheConfig();
@@ -230,6 +257,11 @@ export function runWithCacheContext<T>(
         ? input.tagManifest.snapshot
         : (parent?.tagSnapshotEnabled ?? true);
 
+  const verifiedScope =
+    input.verifiedScope === undefined
+      ? (parent?.verifiedScope ?? null)
+      : input.verifiedScope;
+  const changedPrincipal = parent && verifiedScope !== parent.verifiedScope;
   const active: ActiveRequestCacheContext = {
     execCtx: input.execCtx ?? parent?.execCtx ?? null,
     runtimeEnv:
@@ -244,8 +276,13 @@ export function runWithCacheContext<T>(
       ...input.edgeInvalidators,
     },
     config: mergedConfig,
-    requestToken: input.requestToken ?? parent?.requestToken ?? {},
-    requestCacheRoot: parent?.requestCacheRoot ?? new WeakMap(),
+    valueCacheDisabled: parent?.valueCacheDisabled || input.valueCacheDisabled,
+    requestToken:
+      input.requestToken ??
+      (changedPrincipal ? {} : (parent?.requestToken ?? {})),
+    requestCacheRoot: changedPrincipal
+      ? new WeakMap()
+      : (parent?.requestCacheRoot ?? new WeakMap()),
     collectedTags: parent?.collectedTags ?? new Set(),
     tagReads: parent?.tagReads ?? new Map(),
     tagSnapshotReads: parent?.tagSnapshotReads ?? new Map(),
@@ -257,7 +294,7 @@ export function runWithCacheContext<T>(
     pendingRevalidatedTags: parent?.pendingRevalidatedTags ?? new Set(),
     pendingEdgeInvalidations: parent?.pendingEdgeInvalidations ?? [],
     abortController,
-    verifiedScope: input.verifiedScope ?? parent?.verifiedScope ?? null,
+    verifiedScope,
     rotatedUserEpochs: parent?.rotatedUserEpochs ?? new Map(),
     rotatedTenantEpochs: parent?.rotatedTenantEpochs ?? new Map(),
     rotatedScopeEpochs: parent?.rotatedScopeEpochs ?? new Map(),
@@ -268,7 +305,9 @@ export function runWithCacheContext<T>(
     userEpoch:
       input.userEpoch !== undefined
         ? input.userEpoch
-        : (parent?.userEpoch ?? null),
+        : changedPrincipal
+          ? null
+          : (parent?.userEpoch ?? null),
     inActionCacheScope:
       input.inActionCacheScope ?? parent?.inActionCacheScope ?? false,
     parentScope:
@@ -283,6 +322,11 @@ export function runWithCacheContext<T>(
     dynamicBailout: parent?.dynamicBailout ?? false,
     narrowestScope: parent?.narrowestScope ?? "public",
   };
+
+  // A parent must not retain results from a nested principal under its key.
+  // Set this after deriving the child, which can still use its own policies.
+  if (changedPrincipal) noStore();
+  else if (parent) observationParents.set(active, parent);
 
   if (!ownsController) {
     return requestCacheAls.run(active, fn);
@@ -333,6 +377,7 @@ export function runWithDetachedCacheObservations<T>(fn: () => T): T {
     tagSnapshotEnabled: parent.tagSnapshotEnabled,
     edgeInvalidators: parent.edgeInvalidators,
     config: parent.config,
+    valueCacheDisabled: parent.valueCacheDisabled,
     requestToken: {},
     requestCacheRoot: new WeakMap(),
     collectedTags: new Set(),
@@ -388,8 +433,8 @@ export function getRequestCacheContext(): ActiveRequestCacheContext | null {
 
 /**
  * Return the gateway-verified caller scope (`{ scope, id, epoch, scopeKey }`)
- * forwarded via `ctx.props` into `EdgeCache` for `scoped-edge` APIs and
- * authenticated cached `<Frame>` islands, or `null` for public/unscoped routes.
+ * bound for user/tenant routes in the gateway or forwarded via `ctx.props`
+ * into `EdgeCache`, or `null` for public/unscoped routes.
  */
 export function getVerifiedScope(): VerifiedScopeIdentity | null {
   return requestCacheAls.getStore()?.verifiedScope ?? null;
@@ -421,6 +466,17 @@ export function getActiveUserEpoch(userId: string): string | null {
   const store = requestCacheAls.getStore();
   if (!store) return null;
   return store.rotatedUserEpochs.get(userId.trim()) ?? null;
+}
+
+/** User cookie rotations and tenant revisions have independent namespaces. */
+export function getRotatedEpoch(
+  scope: "user" | "tenant" | "segment",
+  id: string,
+  channel?: string
+): string | null {
+  if (scope === "user") return getActiveUserEpoch(id);
+  if (scope === "tenant") return getActiveScopeEpoch(id, channel);
+  return null;
 }
 
 /**
@@ -598,8 +654,11 @@ export function cacheLife(
   life: CacheLifeProfileName | CacheLife
 ): ResolvedCacheLife {
   const resolved = resolveCacheLife(life);
-  const store = requestCacheAls.getStore();
-  if (store) {
+  for (
+    let store = requestCacheAls.getStore();
+    store;
+    store = observationParents.get(store)
+  ) {
     if (resolved.revalidate <= 0) {
       store.dynamicBailout = true;
       store.narrowestScope = "private";
@@ -627,8 +686,11 @@ export function cacheLife(
  * inside the same request to keep serving from L1/L2/L3 cache.
  */
 export function noStore(): void {
-  const store = requestCacheAls.getStore();
-  if (store) {
+  for (
+    let store = requestCacheAls.getStore();
+    store;
+    store = observationParents.get(store)
+  ) {
     store.dynamicBailout = true;
     store.narrowestScope = "private";
   }
@@ -645,8 +707,11 @@ export function isNoStore(): boolean {
  * `public -> private -> dynamic`).
  */
 export function markPrivateScope(): void {
-  const store = requestCacheAls.getStore();
-  if (store) {
+  for (
+    let store = requestCacheAls.getStore();
+    store;
+    store = observationParents.get(store)
+  ) {
     store.narrowestScope = "private";
   }
 }

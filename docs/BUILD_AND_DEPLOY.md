@@ -12,6 +12,8 @@ This guide covers how to wire `remix-cloudflare-cache` into any Remix 3 + Cloudf
 
 ---
 
+Before sharing rendered fragments across deploys, configure `getVersionId` or `CF_VERSION_METADATA.id` and a distinct preview `cacheEnv`. Rotate `dataVersion` separately when a loader's stored shape changes. Keep authenticated frame URLs outside direct rewrites. Run `pnpm run test:package` to check the consumer with and without Remix, then verify actual session and representation routing in the consuming app. See [[CACHE_STRATEGY]].
+
 ## 1. Recommended Build Pipeline Order
 
 Because Tier 1 static HTML snapshots (`/__prerender/*`) and direct static assets (`public/_headers`, `/client/app.js`) are uploaded alongside the Worker bundle, build in this exact order before every deploy:
@@ -29,7 +31,7 @@ Because Tier 1 static HTML snapshots (`/__prerender/*`) and direct static assets
 
 ## 2. Generating `public/_headers` (Free Direct Static Assets)
 
-Static assets NOT matched by `assets.runWorkerFirst` are served directly from Cloudflare's edge with **0 Worker CPU and free unlimited requests**. Write `public/_headers` as part of your build using `generateStaticHeadersFile()`:
+With top-level Workers Cache off, a matching static asset outside `assets.runWorkerFirst` costs **0 Worker requests and 0 Worker CPU**. Write `public/_headers` as part of your build using `generateStaticHeadersFile()`:
 
 ```ts
 // scripts/generate-headers.mjs
@@ -71,14 +73,17 @@ Generated output:
 
 > **Important:**
 >
-> 1. `_headers` only applies to direct static assets. Files fetched through `env.ASSETS.fetch()` (like `/__prerender/*`) ignore `_headers` and get their headers from `serveHtmlWithStore()` / `serveStaticAsset()`.
+> 1. `_headers` applies to asset responses. A binding fetch can carry rules for its internal file path. Set the public policy explicitly in `serveHtmlWithStore()` / `serveStaticAsset()`.
 > 2. **Keep top-level `cache.enabled = false`** (and enable `cache.enabled = true` only on named entrypoints like `PageCache` and `ApiCache`). Enabling Worker-level `cache.enabled = true` turns free static asset delivery into billed Worker requests!
 
 ---
 
 ## 3. Prerendering Tier 1 Static HTML (`prerenderStaticRoutes`)
 
-Only prerender **immutable / pure-content routes** (guides, marketing, reference docs). Keep DB-backed pages on Tier 2 R2 ISR so `revalidateTag()` can refresh them without redeploying.
+Prerender public documents that can share the same HTML across visitors. Guides and reference pages can stay immutable until the next deploy. For pages that change between builds, you can use the build file until R2 has a regenerated copy.
+
+> [!tip] Choose delivery separately from freshness
+> By default the Worker controls snapshots. For public pages that need no Worker decisions, [[STATIC_DELIVERY_AND_COST]] shows how to opt into exact `directAssets` rewrites. For a request that still needs the gateway, use `edgeCache: false` on its rule to avoid a cached loopback. Keep SWR pages off the direct list.
 
 ```ts
 // scripts/prerender.mjs
@@ -88,6 +93,8 @@ import { router } from "../app/router.ts";
 
 const summary = await prerenderStaticRoutes({
   assetsDir: "public",
+  requireHtmlEnvelope: true,
+  failOnRouteError: true,
   variants: [
     {
       variantPath: "item/en",
@@ -110,7 +117,54 @@ console.log(
 );
 ```
 
-Passing `assetsDir: "public"` (or `clientOutDir` inside Vite's `buildApp` hook) writes snapshots into `public/__prerender/...`, cleans **only** `public/__prerender` (never touching built JS/CSS assets), writes any declared `staticFrames` into `public/_frames/...`, and audits the entire static root against Cloudflare's 20,000-file / 25 MiB caps. For Vite + `@pitlane/vite-plugin-remix` + Cloudflare Workers projects, wrap module loading in `withViteSsrPrerenderServer` from `remix-cloudflare-cache/vite` to stub `cloudflare:workers`, inject the built `__pitlane_assets_manifest.js`, and rewrite `clientEntry(import.meta.url, ...)` automatically.
+Reserve `public/__prerender/` and `public/_frames/<target>/` for generated files. The builder checks for duplicate destinations before cleaning those directories. For example, `/` and `/index` both map to `index.html` in the same document variant. With `cleanOutDir: false`, a failed or rejected route loses its previous file, while routes outside the build keep theirs. Use a clean build when removing routes from the list.
+
+**Snapshot eligibility.** Use anonymous GET requests without `Range`, cookies or credentials. The renderer must return `200 text/html`. `Set-Cookie`, private or non-cacheable directives, `Vary: *` and credential-dependent variants disqualify a response. Encode any other differences, such as locale, in the URL or `variantPath`. `requireHtmlEnvelope` applies only to documents. The builder sets `X-Remix-Frame` and `X-Remix-Target` for each named fragment, including custom requests.
+
+**Frame URLs.** The file for `/guides` in the `docs` pane is `/_frames/docs/guides/index.html`. The browser helpers request the directory URL by default. For exact-file hosting (the Cloudflare config helper's default), pass `{ staticFrames: ["docs"], htmlHandling: "none" }` to both `createStaticFrameResolver` and `createStaticFramePrefetch`. If a fragment is missing or returns the wrong content type, navigation falls back to `fallbackResolveFrame` or a GET of the original route.
+
+For Vite builds, pass `clientOutDir` as `assetsDir` inside `buildApp`. The budget check scans the whole static root, with a default ceiling of 19,500 files and 25 MiB per file. `withViteSsrPrerenderServer` from `remix-cloudflare-cache/vite` stubs `cloudflare:workers`, injects the built `__pitlane_assets_manifest.js` and rewrites `clientEntry(import.meta.url, ...)` for Pitlane.
+
+### Choosing when to refresh a snapshot
+
+`prerenderStrategy` defaults to `"immutable"`: a matching file wins without an R2 read. Set it on `createCloudflareRemixApp` for all `prerender-and-r2` HTML rules, override it on a rule, or pass it directly to `serveHtmlWithStore`. Keep `storage: "r2"` for dynamic routes with no build file.
+
+```ts
+const app = createCloudflareRemixApp<Env>({
+  htmlRouter: router,
+  resolveProps: () => ({ locale: "en" }),
+  getAssets: (env) => env.ASSETS,
+  getBucket: (env) => env.CACHE_BUCKET,
+  rules: [
+    {
+      name: "catalog",
+      match: "/catalog",
+      kind: "html",
+      storage: "prerender-and-r2",
+      prerenderStrategy: "swr",
+      life: { revalidate: 60, expire: 3600 },
+      tags: ["catalog"],
+    },
+  ],
+});
+```
+
+This example uses `/__prerender/en/catalog.html`. On an edge miss, the store checks the versioned R2 key first. Only a confirmed missing key allows the dated file to serve the request. A rejected variant, unreadable bucket or disabled R2 falls through to live rendering. An existing R2 object follows its own freshness, invalidation and error policy.
+
+| Age of the build file | Result when R2 has no entry |
+| --- | --- |
+| Under 60 seconds | `PRERENDER` with `Age`. No origin render or R2 write. |
+| 60 to under 3,600 seconds | `PRERENDER-STALE`. A GET schedules a refresh with `waitUntil`. HEAD returns headers only. The stale response sends `private, no-store` so the edge checks again on the next request. |
+| 3,600 seconds or more | Wait for a live render. A failed refresh cannot restart the build clock. |
+
+`expire` measures total age, so this example allows 3,540 seconds of SWR. For explicit control over error fallback, replace `life` with `policy: { freshSec: 60, staleSec: 3540, staleIfErrorSec: 0, browser: "public, max-age=0, must-revalidate" }`. The `life` shorthand gives R2 a separate 24-hour stale-if-error allowance. `staleSec: 0` disables background reuse after the fresh window.
+
+> [!important] Use a fixed timestamp
+> Set `prerenderedAtMs` on the app or HTML store to the build time in Unix milliseconds. Otherwise the store uses the file's `Last-Modified`, then `CF_VERSION_METADATA.timestamp` from the request context as a deployment-time estimate. Use an explicit build time if deploying older files. An unknown, invalid or future timestamp requires live rendering. Never pass the current request time.
+
+Declare the build file's dependencies in `tags` (or `tagsFor` on the store). Static files do not carry loader observations. A soft invalidation can trigger SWR early; a hard purge or elapsed grace period skips the file. Regenerated R2 entries also include tags collected during rendering. The built-in refresh runs once per active key per isolate. For slower renders, pass `enqueueRevalidate` to `serveHtmlWithStore` to dispatch a job instead.
+
+For an on-demand rebuild, run `app.handleHtml(request, env, ctx)` or `serveHtmlWithStore` inside `runWithCacheContext({ isolated: true, isOnDemandRevalidate: true }, ...)` with a public GET. This bypasses the snapshot and writes a cacheable render to R2. Invalidate existing edge entries separately. The deployed file stays intact: `"swr"` prefers the new R2 copy, while `"immutable"` keeps serving the file. See [[ARCHITECTURAL_DECISIONS#Forced renders and freshness]].
 
 ---
 
@@ -218,11 +272,13 @@ export default defineCfRemixCacheConfig(
 
 ## 5. Package Scripts & Documentation Build
 
-Run these from the repository root. For development, use Node 22.18+, 24.11+ or 26+ on a supported release line. `pnpm install` supplies Vite+ locally.
+Run these from the repository root. For development, use Node 22.19+, 24.11+ or 26+ on a supported release line. `pnpm install` supplies Vite+ locally.
 
 | Script | Purpose |
 | --- | --- |
 | `pnpm run build` | `vp pack` builds all source exports together to share request state. Outputs ESM and NodeNext-compatible declarations in `dist/`. |
+| `pnpm run cost` | Compare direct, gateway, cached and storage-heavy traffic. Supply a monthly usage JSON file for a custom estimate. |
+| `pnpm run cost:d1` | Check one billing period against `MAX_D1_OVERAGE_USD`, or use `--recent` to check five-minute D1 row counts with `cf`. See [[STATIC_DELIVERY_AND_COST]]. |
 | `pnpm test` | `vp test run` runs the Vitest suite, including `test:package`. Use `pnpm exec vp test watch` for watch mode. |
 | `pnpm run test:package` | Pack and install into an offline consumer. Check imports and types without Remix, then exercise the real router and navigation with Remix. |
 | `pnpm run check` | `vp check` runs format and lint checks. Standalone checkouts also enable type diagnostics. In a workspace, `vp check` follows the root settings. |
@@ -237,9 +293,9 @@ Run these from the repository root. For development, use Node 22.18+, 24.11+ or 
 
 After deploying, verify every layer with `curl -sS -D - -o /dev/null`:
 
-1. **Direct static asset (free, 0 CPU)**: `GET /client/app.js` → `200`, `cf-cache-status: HIT` (repeat).
+1. **Direct static asset**: `GET /client/app.js` → `200`. Confirm Worker invocations separately. A cache hit alone does not establish free delivery.
 2. **Prerender shield**: `GET /__prerender/<variant>/guides.html` → `404`, `cache-control: private, no-store`.
-3. **Layer 3 Tier 1 HTML**: `GET /guides/<slug>` → `200`, `x-<ns>-store: PRERENDER`, repeat → `cf-cache-status: HIT`.
+3. **Tier 1 HTML**: Worker-controlled files return `x-<ns>-store: PRERENDER` on a file hit. A direct rewrite should return the public document without a Worker store header or `Location`.
 4. **Layer 3 Tier 2 R2 HTML**: `GET /co/<slug>` → `200`, `x-<ns>-store: MISS` → `R2-HIT` / `cf-cache-status: HIT`.
 5. **Layer 4 Edge-only API**: `GET /api/search?q=cotton` → `200`, `x-<ns>-store: BYPASS`, repeat `?q=Cotton` → `cf-cache-status: HIT` or `UPDATING`.
 6. **Layer 4 R2 API (survives UI deploy)**: `GET /badge/<slug>.svg` & `GET /sitemap.xml` → `200`, `x-<ns>-store: MISS` → repeat `cf-cache-status: HIT` (and `R2-HIT` after a new UI deploy!).

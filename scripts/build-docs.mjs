@@ -21,7 +21,7 @@ const API_REF_PATH = path.join(DOCS_DIR, "API_REFERENCE.md");
 const checkOnly = process.argv.includes("--check");
 
 const descriptions = {
-  ".": "Request context, data loaders, Remix middleware, cache policy and invalidation.",
+  ".": "Request context, data loaders, rendered components, Remix middleware, cache policy and invalidation.",
   "./alchemy": "Alchemy deployment and build adapters.",
   "./build": "Build-time asset, entrypoint and bundle checks.",
   "./cf": "Cloudflare CLI integration.",
@@ -29,7 +29,8 @@ const descriptions = {
   "./cloudflare":
     "Worker entrypoints, gateway, scoped responses and storage adapters.",
   "./cloudflare/config": "Cloudflare configuration builders.",
-  "./data": "Typed data loaders and payload-aware caching.",
+  "./data":
+    "Typed data loaders, rendered components and payload-aware caching.",
   "./fetch": "Outbound HTTP caching and reusable API clients.",
   "./i18n": "Route localization, translated paths and hreflang.",
   "./navigation": "Link and form helpers requiring Remix 3.",
@@ -198,6 +199,7 @@ async function buildApiReferenceMarkdown() {
     "- [Dynamic Page Keying & Per-User Rules](./DYNAMIC_KEYING_AND_USER_RULES.md)",
     "- [Platform Interaction & Multi-Service Mesh](./PLATFORM_INTERACTION.md)",
     "- [Build, Prerender & Deploy Guide](./BUILD_AND_DEPLOY.md)",
+    "- [Static Delivery and Cloudflare Cost](./STATIC_DELIVERY_AND_COST.md)",
     "",
     "## Subpath Exports Overview",
     "",

@@ -23,6 +23,7 @@ import {
 } from "./cache-version.ts";
 import {
   getRequestCacheContext,
+  hasPendingRevalidatedTag,
   markPendingRevalidatedTags,
   queuePendingEdgeInvalidation,
   recordActionRevalidation,
@@ -784,6 +785,9 @@ export async function evaluateTagState(
     )?.entry;
     if (marker) entries.push(marker);
   }
+  // The snapshot or per-tag read may have crossed the grace deadline.
+  // An explicit evaluation clock is still authoritative for callers replaying events.
+  const checkedAt = options?.nowMs === undefined ? currentCacheClockMs() : now;
   let isStale = false;
   for (const entry of entries) {
     if (!entry) continue;
@@ -795,7 +799,7 @@ export async function evaluateTagState(
     const invalidatedAt = entry.stale ?? entry.expired;
     if (
       typeof entry.expired === "number" &&
-      entry.expired <= now &&
+      entry.expired <= checkedAt &&
       typeof invalidatedAt === "number" &&
       invalidatedAt >= entryCreatedAtMs
     ) {
@@ -806,6 +810,24 @@ export async function evaluateTagState(
     }
   }
   return isStale ? "stale" : "fresh";
+}
+
+// Only an unchanged, still valid object can skip renewal. Check the markers
+// before the origin starts (including on a frozen Worker clock), and keep the
+// deadline rather than a boolean so body streaming counts against the TTL.
+export async function refreshDeadline(
+  tags: readonly string[],
+  cachedAt: number,
+  ttlMs: number,
+  options: EvaluateTagStateOptions
+): Promise<number> {
+  const deadline = cachedAt + ttlMs;
+  if (Date.now() >= deadline) return 0;
+  if (options.enabled === false) return deadline;
+  if (hasPendingRevalidatedTag(tags)) return 0;
+  return (await evaluateTagState(tags, cachedAt, options)) === "fresh"
+    ? deadline
+    : 0;
 }
 
 export type RevalidateTagOptions = {

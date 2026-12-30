@@ -56,6 +56,51 @@ export function boundMaxAge(control: string, seconds: number): string {
   );
 }
 
+/** Seconds already spent in upstream caches before this hop. */
+export function upstreamAge(headers: Headers): number {
+  return Math.max(0, Number(headers.get("age")) || 0);
+}
+
+/** Duplicate directives take the shorter duration; malformed durations fail closed. */
+export function parseCacheDurations(control: string) {
+  let maxAge = Infinity;
+  let shared: number | undefined;
+  let swr: number | undefined;
+  let sie: number | undefined;
+  let revalidate = false;
+  for (const part of control.split(",")) {
+    if (/^\s*(?:must-revalidate|proxy-revalidate)\s*$/i.test(part)) {
+      revalidate = true;
+      continue;
+    }
+    const directive =
+      /^\s*(s-maxage|max-age|stale-while-revalidate|stale-if-error)\s*(?:=|$)/i.exec(
+        part
+      );
+    if (!directive) continue;
+    const value = /^\s*(?:"(\d+)"|(\d+))\s*$/.exec(
+      part.slice(directive[0].length)
+    );
+    const parsed = Number(value?.[1] ?? value?.[2] ?? 0);
+    const seconds = Number.isSafeInteger(parsed) ? parsed : 0;
+    switch (directive[1]!.toLowerCase()) {
+      case "s-maxage":
+        shared = Math.min(shared ?? Infinity, seconds);
+        break;
+      case "max-age":
+        maxAge = Math.min(maxAge, seconds);
+        break;
+      case "stale-while-revalidate":
+        swr = Math.min(swr ?? Infinity, seconds);
+        break;
+      case "stale-if-error":
+        sie = Math.min(sie ?? Infinity, seconds);
+        break;
+    }
+  }
+  return { maxAge: shared ?? maxAge, shared, swr, sie, revalidate };
+}
+
 /** Upper bound for shared reuse, before subtracting Age. A shared directive
  * takes precedence over browser max-age within the same header. */
 export function sharedMaxAge(headers: Headers): number {
@@ -67,23 +112,7 @@ export function sharedMaxAge(headers: Headers): number {
   ]) {
     const control = headers.get(name);
     if (!control) continue;
-    let shared: number | undefined;
-    let general = Infinity;
-    for (const part of control.split(",")) {
-      const directive = /^\s*(s-maxage|max-age)\s*(?:=|$)/i.exec(part);
-      if (!directive) continue;
-      const value = /^\s*(?:"(\d+)"|(\d+))\s*$/.exec(
-        part.slice(directive[0].length)
-      );
-      const seconds = Number(value?.[1] ?? value?.[2] ?? 0);
-      if (!Number.isSafeInteger(seconds)) return 0;
-      if (directive[1]!.toLowerCase() === "s-maxage") {
-        shared = Math.min(shared ?? Infinity, seconds);
-      } else {
-        general = Math.min(general, seconds);
-      }
-    }
-    limit = Math.min(limit, shared ?? general);
+    limit = Math.min(limit, parseCacheDurations(control).maxAge);
   }
   return limit;
 }
@@ -183,8 +212,43 @@ export function matchesIfNoneMatch(
 
 /** Returns `true` when `Content-Type` denotes an HTML document or fragment. */
 export function isHtmlContentType(headers: Headers): boolean {
-  const ct = (headers.get("content-type") ?? "").toLowerCase();
-  return ct.includes("text/html");
+  return /^text\/html\s*(?:;|$)/i.test(headers.get("content-type") ?? "");
+}
+
+export function isComponentRequest(headers: Headers): boolean {
+  return (
+    headers.has("rsc") || /text\/x-component/i.test(headers.get("accept") ?? "")
+  );
+}
+
+// A document snapshot has no key dimension for a fragment or data payload.
+export function isDocumentSnapshotRequest(
+  pathname: string,
+  headers: Headers
+): boolean {
+  return (
+    !pathname.endsWith(".data") &&
+    !headers.has("x-remix-frame") &&
+    !headers.get("x-remix-target")?.trim() &&
+    !isComponentRequest(headers)
+  );
+}
+
+// A static file cannot check credentials or a per-request variant fingerprint.
+export function isPublicSnapshot(response: Response): boolean {
+  return (
+    response.status === 200 &&
+    isHtmlContentType(response.headers) &&
+    !forbidsStorage(response.headers) &&
+    !response.headers
+      .get("vary")
+      ?.split(",")
+      .some((field) =>
+        /^(?:cookie|authorization|proxy-authorization|cf-access-jwt-assertion)$/i.test(
+          field.trim()
+        )
+      )
+  );
 }
 
 /** Normalize a single string or string list into trimmed unique non-empty values. */

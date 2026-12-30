@@ -6,10 +6,26 @@
  * on sanitize/length order.
  */
 
-import { getDefaultCacheConfig, getRequestCacheContext } from "./context.ts";
+import {
+  getActiveScopeEpoch,
+  getActiveUserEpoch,
+  getDefaultCacheConfig,
+  getRequestCacheContext,
+} from "./context.ts";
 import { sha256HexSync } from "./crypto.ts";
 import { appendCacheEnvToVersion } from "./types.ts";
 import type { ResolvedCacheConfig, VerifiedScopeIdentity } from "./types.ts";
+
+export function resolveDefaultVersionId(env: unknown): string | null {
+  const meta = (env as { CF_VERSION_METADATA?: { id?: unknown } } | null)
+    ?.CF_VERSION_METADATA;
+  return typeof meta?.id === "string" && meta.id.trim() ? meta.id.trim() : null;
+}
+
+export function resolveDefaultCacheEnv(env: unknown): string | null {
+  const raw = (env as { REMIX_CACHE_ENV?: unknown } | null)?.REMIX_CACHE_ENV;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
 
 /** Sanitize an R2 schema or deploy version segment into `[a-zA-Z0-9._-]`. */
 export function sanitizeStoreVersion(
@@ -76,6 +92,26 @@ export function verifiedPartition(scope: VerifiedScopeIdentity): string {
       scope.epoch,
     ])
   );
+}
+
+// A handler can know who signed in even when the signed epoch was rejected,
+// or when a mutation has already retired the request's original epoch.
+export function reusablePartition(
+  identity?: VerifiedScopeIdentity | null
+): string | null {
+  if (
+    !identity?.id?.trim() ||
+    !identity.scopeKey?.trim() ||
+    !identity.epoch?.trim()
+  )
+    return null;
+  const rotated =
+    identity.scope === "user"
+      ? getActiveUserEpoch(identity.id)
+      : getActiveScopeEpoch(identity.id, identity.channel);
+  return rotated && rotated !== identity.epoch
+    ? null
+    : verifiedPartition(identity);
 }
 
 /** Partition process-local entries and locks by configuration and bindings. */

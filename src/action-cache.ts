@@ -48,7 +48,7 @@ import type {
 import {
   adapterId,
   resolveStoreVersion,
-  verifiedPartition,
+  reusablePartition,
 } from "./cache-version.ts";
 import {
   cacheLife,
@@ -88,7 +88,7 @@ import type {
   CspSentinel,
   RemixCspMiddlewareExports,
 } from "./csp-nonce.ts";
-import { resolveInvalidationFence } from "./fence.ts";
+import { captureRefresh, resolveInvalidationFence } from "./fence.ts";
 import type {
   InvalidationFenceAdapter,
   InvalidationFenceInput,
@@ -110,6 +110,7 @@ import {
 import { readRemixFrameTarget } from "./gateway.ts";
 import {
   appendVaryHeader,
+  boundMaxAge,
   forbidsStorage,
   hasCredentials,
   isHtmlContentType,
@@ -118,6 +119,7 @@ import {
   stripCdnCacheHeaders,
   toHeaderTag,
   toUniqueTrimmedList,
+  upstreamAge,
 } from "./http-utils.ts";
 import type { I18nRouter } from "./i18n.ts";
 import type { L2PurgeAdapter, PurgeMode } from "./invalidation.ts";
@@ -134,6 +136,7 @@ import type {
 } from "./l1-lru.ts";
 import {
   readResponseBytesBounded,
+  responsePolicy,
   stampBypassNoStoreResponse,
 } from "./r2-store-utils.ts";
 import {
@@ -423,6 +426,7 @@ const runtimeStorage = new AsyncLocalStorage<InternalRemixCacheRuntime>();
 const CACHEABLE_STATUS_CODES = new Set([200, 203, 204, 301, 308]);
 const DEFAULT_MAX_STREAM_BYTES = 2 * 1024 * 1024;
 const INTERNAL_STRIP_HEADERS = new Set([
+  "age",
   "x-rc-tags",
   "x-rc-ttl",
   "x-rc-swr",
@@ -482,6 +486,8 @@ function normalizeI18nConfig(
 }
 
 function stripInternalRcHeaders(headers: Headers): void {
+  // Action hits advertise remaining lifetimes, including any time in L2.
+  headers.delete("age");
   headers.delete("x-rc-tags");
   headers.delete("x-rc-ttl");
   headers.delete("x-rc-swr");
@@ -566,6 +572,22 @@ function computeEffectivePolicy(
   return effective;
 }
 
+// Action records and parent frames use remaining seconds. A live response
+// keeps the upstream Age and the full (bounded) max-age instead.
+function remainingActionPolicy(
+  headers: Headers,
+  base: EdgePolicy,
+  bufferedMs: number
+): EdgePolicy {
+  const bounded = responsePolicy(headers, base);
+  const elapsed =
+    upstreamAge(headers) + Math.max(0, Math.floor(bufferedMs / 1000));
+  return {
+    ...bounded,
+    freshSec: Math.max(0, Math.floor(bounded.freshSec - elapsed)),
+  };
+}
+
 function bubbleChildScopeToParent(
   parent: ActiveRequestCacheContext | null,
   child: {
@@ -621,6 +643,7 @@ function createChildActionScope(
     tagSnapshotEnabled: parent?.tagSnapshotEnabled ?? true,
     edgeInvalidators: parent ? { ...parent.edgeInvalidators } : {},
     config: cfg,
+    valueCacheDisabled: parent?.valueCacheDisabled,
     requestToken: parent?.requestToken ?? {},
     requestCacheRoot: parent?.requestCacheRoot ?? new WeakMap(),
     collectedTags: new Set(),
@@ -1015,9 +1038,7 @@ export function remixCache(
     } else {
       userEpoch =
         parentCacheScope?.userEpoch ??
-        (parentCacheScope?.verifiedScope
-          ? verifiedPartition(parentCacheScope.verifiedScope)
-          : null);
+        reusablePartition(parentCacheScope?.verifiedScope);
     }
 
     const runtimeEnv = parentCacheScope?.runtimeEnv;
@@ -1585,9 +1606,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
     const baseUserEpoch = runtime
       ? runtime.userEpoch
       : (existingCtx?.userEpoch ??
-        (existingCtx?.verifiedScope
-          ? verifiedPartition(existingCtx.verifiedScope)
-          : null));
+        reusablePartition(existingCtx?.verifiedScope));
     const prefix =
       policy.prefix ?? runtime?.prefix ?? DEFAULT_SYNTHETIC_CACHE_PREFIX;
     const getNowMs = runtime?.nowMs ?? (() => Date.now());
@@ -1748,7 +1767,10 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
     const singleflight = runtime?.singleflight ?? null;
     const activeFence =
       policy.fence === false ? null : (runtime?.fence ?? null);
-    const useCoalesce = policy.coalesce !== false && singleflight !== null;
+    const useCoalesce =
+      !existingCtx?.isOnDemandRevalidate &&
+      policy.coalesce !== false &&
+      singleflight !== null;
     const sharedCache = resolveSharedCache(
       policy.l2 !== undefined ? policy.l2 : runtime?.l2
     );
@@ -1900,28 +1922,36 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
 
     const persistToStorage = async (
       record: SharedCacheRecord,
-      contentType: string,
+      headers: Headers,
+      receivedAt: number,
       bounds: CacheLifeBounds | undefined
     ): Promise<void> => {
       if (!storageConfig || !storageAdapter || !storageKey) return;
       // The artifact can outlive a PoP entry, but never the data it embeds.
+      const writeNow = getNowMs();
+      const durable = remainingActionPolicy(
+        headers,
+        {
+          freshSec: Math.floor(storageConfig.ttl ?? DEFAULT_STORAGE_TTL_SEC),
+          staleSec: Math.floor(storageConfig.swr ?? DEFAULT_STORAGE_SWR_SEC),
+          staleIfErrorSec: 0,
+          browser: "",
+        },
+        writeNow - receivedAt
+      );
       const storageTtl = Math.min(
-        Math.floor(storageConfig.ttl ?? DEFAULT_STORAGE_TTL_SEC),
+        durable.freshSec,
         bounds?.revalidate ?? Infinity
       );
       if (!(storageTtl > 0)) return;
       const storageSwr = Math.max(
         0,
-        Math.min(
-          Math.floor(storageConfig.swr ?? DEFAULT_STORAGE_SWR_SEC),
-          (bounds?.expire ?? Infinity) - storageTtl
-        )
+        Math.min(durable.staleSec, (bounds?.expire ?? Infinity) - storageTtl)
       );
-      const writeNow = getNowMs();
       const meta: StoredResponseMetadata = {
         status: record.status,
         statusText: record.statusText || "OK",
-        contentType,
+        contentType: headers.get("content-type") ?? "application/octet-stream",
         etag: record.etag,
         headers: record.headers,
         storedAt: record.storedAt,
@@ -1938,6 +1968,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
     const persistRecord = async (
       record: SharedCacheRecord,
       headers: Headers,
+      receivedAt: number,
       renderScope: ActiveRequestCacheContext
     ) => {
       const writes: Promise<unknown>[] = [];
@@ -1952,7 +1983,8 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
         writes.push(
           persistToStorage(
             record,
-            headers.get("content-type") ?? "application/octet-stream",
+            headers,
+            receivedAt,
             renderScope.storageLifeBounds
           )
         );
@@ -1967,6 +1999,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
       if (!releaseRefresh) return;
 
       const bgStartedAt = activeFence?.beginRender(getNowMs()) ?? getNowMs();
+      const current = captureRefresh(`action:${keyStr}`);
       const storedAt = getFreshCacheTimestamp(staticTags);
       const bgRuntime: InternalRemixCacheRuntime | null = runtime
         ? {
@@ -2005,6 +2038,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
               );
             }
           );
+          const receivedAt = getNowMs();
           if (bgScope.pendingChildren.length > 0) {
             await Promise.allSettled(bgScope.pendingChildren);
           }
@@ -2024,8 +2058,12 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
           if (bgScope.pendingChildren.length > 0) {
             await Promise.allSettled(bgScope.pendingChildren);
           }
-          const eff = runWithExistingCacheContext(bgScope, () =>
-            computeEffectivePolicy(policy, configuredLife)
+          const eff = remainingActionPolicy(
+            freshRes.headers,
+            runWithExistingCacheContext(bgScope, () =>
+              computeEffectivePolicy(policy, configuredLife)
+            ),
+            getNowMs() - receivedAt
           );
           const tags = [...bgScope.collectedTags];
           const staleByMutation =
@@ -2037,6 +2075,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
             ) ?? false;
           if (
             bgScope.dynamicBailout ||
+            !current() ||
             staleByMutation ||
             (policy.tagManifest !== false &&
               evaluateIsolateTagStateSync(tags, storedAt) !== "fresh") ||
@@ -2063,7 +2102,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
             nonceOffsets: bgNonceOffsets,
           };
           l1?.set(keyStr, record, getNowMs());
-          await persistRecord(record, freshRes.headers, bgScope);
+          await persistRecord(record, freshRes.headers, receivedAt, bgScope);
         } catch {
           // Keep existing stale L1 / storage entry intact on background refresh error
         } finally {
@@ -2228,6 +2267,23 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
       flightHandle: InflightHandle | null,
       streamOnly = false
     ): Promise<Response> => {
+      // A purge or forced render may also win while we wait on the lower tiers.
+      const renderStartedAt =
+        activeFence?.beginRender(getNowMs()) ?? getNowMs();
+      const current = keyStr
+        ? captureRefresh(
+            `action:${keyStr}`,
+            method === "GET" && existingCtx?.isOnDemandRevalidate
+          )
+        : undefined;
+      const superseded = (tags: Iterable<string>) =>
+        current?.() === false ||
+        activeFence?.isStaleRender(
+          renderStartedAt,
+          [...tags, ...activeFenceTags],
+          pathname,
+          requestOrigin
+        ) === true;
       // 2A. Check L2 `caches.default` ONCE for the entire coalesced group
       if (
         sharedCache &&
@@ -2264,19 +2320,39 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
                 ? "expired"
                 : "fresh";
 
-          const l2Now = getNowMs();
           const effectiveTtl = Math.min(storedTtl, basePolicy.freshSec);
-          const ageMs = Math.max(0, l2Now - filledAt);
+          const freshUntil = filledAt + effectiveTtl * 1000;
           const isFresh =
             l2Hit.status === 200 &&
             !rejectsResponse(l2Hit.headers) &&
             tagState === "fresh" &&
-            ageMs < effectiveTtl * 1000;
-
-          if (isFresh) {
-            const effTtl = Math.max(
-              1,
-              Math.ceil((effectiveTtl * 1000 - ageMs) / 1000)
+            effectiveTtl > 0 &&
+            getNowMs() < freshUntil;
+          // Buffer only for an L1 fill or a follower. Reading the body can
+          // consume the remaining TTL, so decide reuse after that read.
+          const maxItem = l1?.maxItemBytes ?? 256 * 1024;
+          const bytes =
+            isFresh &&
+            method === "GET" &&
+            !streamOnly &&
+            (l1 || flightHandle) &&
+            !(Number(l2Hit.headers.get("content-length")) > maxItem)
+              ? await readResponseBytesBounded(l2Hit.clone(), maxItem)
+              : null;
+          const checkedAt = getNowMs();
+          if (
+            isFresh &&
+            bytes !== undefined &&
+            checkedAt < freshUntil &&
+            !superseded(storedTags) &&
+            !hasPendingRevalidatedTag(storedTags) &&
+            (policy.tagManifest === false ||
+              evaluateIsolateTagStateSync(storedTags, storedAt, checkedAt) ===
+                "fresh")
+          ) {
+            const effTtl = Math.min(
+              effectiveTtl,
+              Math.ceil((freshUntil - checkedAt) / 1000)
             );
             bubbleChildScopeToParent(parentActionScope, {
               bailedOut: false,
@@ -2286,13 +2362,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
               tags: storedTags,
             });
 
-            const contentLen = Number(
-              l2Hit.headers.get("content-length") ?? NaN
-            );
-            const maxItem = l1?.maxItemBytes ?? 256 * 1024;
-
-            // Oversized L2 response (> maxItemBytes): stream straight from L2 without buffering into V8 heap
-            const streamL2 = () => {
+            if (!bytes) {
               flightHandle?.settle({ kind: "l2-stream-only" });
               const outHeaders = formatL2HitHeaders(
                 new Headers(l2Hit.headers),
@@ -2300,29 +2370,12 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
                 storedSwr,
                 storedTags
               );
-              const wireStream = patchStreamIfNeeded(l2Hit.body, outHeaders);
-              return new Response(wireStream, {
-                status: l2Hit.status,
-                statusText: l2Hit.statusText,
-                headers: outHeaders,
-              });
-            };
-            if (
-              method === "GET" &&
-              (streamOnly || contentLen > maxItem || (!l1 && !flightHandle))
-            )
-              return streamL2();
-
-            if (method === "HEAD") {
-              void l2Hit.body?.cancel();
-              const outHeaders = formatL2HitHeaders(
-                new Headers(l2Hit.headers),
-                effTtl,
-                storedSwr,
-                storedTags
+              if (method === "HEAD") void l2Hit.body?.cancel().catch(() => {});
+              const wireStream = patchStreamIfNeeded(
+                method === "HEAD" ? null : l2Hit.body,
+                outHeaders
               );
-              patchStreamIfNeeded(null, outHeaders);
-              return new Response(null, {
+              return new Response(wireStream, {
                 status: l2Hit.status,
                 statusText: l2Hit.statusText,
                 headers: outHeaders,
@@ -2332,11 +2385,6 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
             const l2Offsets = parseNonceOffsetsHeader(
               l2Hit.headers.get(NONCE_OFFSETS_HEADER)
             );
-            const bytes = await readResponseBytesBounded(
-              l2Hit.clone(),
-              maxItem
-            );
-            if (!bytes) return streamL2();
             void l2Hit.body?.cancel().catch(() => {});
             const record: SharedCacheRecord = {
               status: l2Hit.status,
@@ -2357,7 +2405,12 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
                     : undefined,
             };
 
-            l1?.set(keyStr, record, getNowMs());
+            // Keep the exact deadline even when wire-level TTL rounds up.
+            l1?.set(
+              keyStr,
+              record,
+              Math.min(checkedAt, freshUntil - effTtl * 1000)
+            );
             flightHandle?.settle({ kind: "record", record });
 
             return formatRecordClientResponse(
@@ -2377,7 +2430,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
             );
           }
 
-          void l2Hit.body?.cancel();
+          void l2Hit.body?.cancel().catch(() => {});
         }
       }
 
@@ -2389,21 +2442,24 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
         keyStr &&
         !existingCtx?.isOnDemandRevalidate
       ) {
-        const now = getNowMs();
         const stored = await readStoredResponse(storageAdapter, storageKey, {
           maxBufferBytes: streamOnly
             ? 0
             : (storageConfig.maxBufferBytes ?? maxBytes),
           ttl: storageConfig.ttl ?? DEFAULT_STORAGE_TTL_SEC,
           swr: storageConfig.swr ?? DEFAULT_STORAGE_SWR_SEC,
-          now,
+          now: getNowMs,
           tagStore: existingCtx?.r2 ?? storageAdapter,
           tagManifest: policy.tagManifest,
         });
-        if (stored) {
+        if (stored && superseded(stored.meta.tags)) {
+          if (stored.kind === "stream")
+            void stored.body.cancel().catch(() => {});
+        } else if (stored) {
+          const now = getNowMs();
           const basePolicy = computeEffectivePolicy(policy, configuredLife);
           const remainingFreshSec = Math.max(
-            1,
+            0,
             Math.floor((stored.meta.freshUntil - now) / 1000)
           );
           const backfillTtl =
@@ -2489,8 +2545,6 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
       }
 
       // 2B. Cache MISS (or standalone header-only mode): open child action scope
-      const renderStartedAt =
-        activeFence?.beginRender(getNowMs()) ?? getNowMs();
       const storedAt = getFreshCacheTimestamp(staticTags);
       const scopeState = createChildActionScope(
         existingCtx ?? null,
@@ -2534,13 +2588,18 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
         throw error;
       }
 
+      const receivedAt = getNowMs();
+      const remainingPolicy = () =>
+        remainingActionPolicy(
+          response.headers,
+          computeEffectivePolicy(policy, configuredLife),
+          getNowMs() - receivedAt
+        );
       let bubbledToParent = false;
       const bubbleFinalToParent = (forcedBailout = false): void => {
         if (bubbledToParent) return;
         bubbledToParent = true;
-        const eff = runWithExistingCacheContext(scopeState, () =>
-          computeEffectivePolicy(policy, configuredLife)
-        );
+        const eff = runWithExistingCacheContext(scopeState, remainingPolicy);
         const effectiveScope: CacheScope =
           scope === "private" || scopeState.narrowestScope === "private"
             ? "private"
@@ -2568,6 +2627,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
       // Fail-closed synchronous checks
       if (
         !CACHEABLE_STATUS_CODES.has(response.status) ||
+        superseded(scopeState.collectedTags) ||
         rejectsResponse(response.headers)
       ) {
         flightHandle?.settle({ kind: "bypass" });
@@ -2608,7 +2668,10 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
         isNoStore()
       );
       const effective = runWithExistingCacheContext(scopeState, () =>
-        computeEffectivePolicy(policy, configuredLife)
+        responsePolicy(
+          response.headers,
+          computeEffectivePolicy(policy, configuredLife)
+        )
       );
       if (syncDynamicBailout || !(effective.freshSec > 0)) {
         flightHandle?.settle({ kind: "bypass" });
@@ -2653,7 +2716,10 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
         headers.delete("cache-tag");
         appendVaryHeader(headers, "Cookie", "Authorization");
       } else {
-        headers.set("cache-control", effective.browser);
+        headers.set(
+          "cache-control",
+          boundMaxAge(effective.browser, effective.freshSec)
+        );
         headers.delete("cloudflare-cdn-cache-control");
         const cdnParts = ["public", `max-age=${effective.freshSec}`];
         if (effective.staleSec > 0) {
@@ -2732,19 +2798,10 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
                 await Promise.allSettled(scopeState.pendingChildren);
               }
 
-              const finalEffective = computeEffectivePolicy(
-                policy,
-                configuredLife
-              );
+              const finalEffective = remainingPolicy();
               const finalScope = getCollectedScope();
               const finalTags = getCollectedTags();
-              const staleByMutation =
-                activeFence?.isStaleRender(
-                  renderStartedAt,
-                  [...finalTags, ...activeFenceTags],
-                  pathname,
-                  requestOrigin
-                ) ?? false;
+              const staleByMutation = superseded(finalTags);
               const finalBailed =
                 scopeState.dynamicBailout ||
                 context.request.signal.aborted ||
@@ -2795,7 +2852,12 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
               flightHandle?.settle({ kind: "record", record });
 
               // 3. Persist to PoP L2 Cache API & opt-in durable `CacheStorageAdapter`
-              await persistRecord(record, response.headers, scopeState);
+              await persistRecord(
+                record,
+                response.headers,
+                receivedAt,
+                scopeState
+              );
             } catch {
               scopeState.dynamicBailout = true;
               bubbleFinalToParent(true);

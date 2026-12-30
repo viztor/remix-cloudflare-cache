@@ -19,7 +19,7 @@ import {
   scheduleBackground,
 } from "./context.ts";
 import { sanitizeForWorkersCacheApi } from "./headers.ts";
-import { forbidsStorage, sharedMaxAge } from "./http-utils.ts";
+import { forbidsStorage, sharedMaxAge, upstreamAge } from "./http-utils.ts";
 import type { ExecutionContextLike, SharedCacheLike } from "./types.ts";
 
 const STORED_AT = "x-rc-cache-api-at";
@@ -127,6 +127,14 @@ async function openNamedOrDefaultCache(
 export function createWorkersCacheApiStore(
   options?: WorkersCacheApiOptions
 ): WorkersCacheApiStore {
+  return createGuardedCacheApiStore(options);
+}
+
+/** Internal fills can be superseded while opening a named cache. */
+export function createGuardedCacheApiStore(
+  options: WorkersCacheApiOptions | undefined,
+  current?: () => boolean
+): WorkersCacheApiStore {
   const resolveOrigin = () =>
     options?.keyOrigin?.replace(/\/+$/, "") ||
     (getRequestCacheContext()?.config ?? getDefaultCacheConfig()).cacheOrigin;
@@ -192,7 +200,7 @@ export function createWorkersCacheApiStore(
     putOpts: WorkersCacheApiPutOptions
   ): Promise<boolean> => {
     // Cloudflare's Cache API throws on 206 Partial Content and rejects non-standard statuses.
-    const age = Math.max(0, Number(response.headers.get("age")) || 0);
+    const age = upstreamAge(response.headers);
     const ttl = Math.min(
       Math.floor(putOpts.maxAgeSec),
       sharedMaxAge(response.headers)
@@ -215,14 +223,16 @@ export function createWorkersCacheApiStore(
       if (vary.split(",").some((name) => !keyed.has(name.trim().toLowerCase())))
         return false;
     }
+    const storedAt = Date.now() - age * 1000;
     const cache = await openNamedOrDefaultCache(options);
-    if (!cache) return false;
+    if (!cache || current?.() === false || Date.now() - storedAt >= ttl * 1000)
+      return false;
     try {
       const req = toRequest(key);
       const sanitized = sanitizeForWorkersCacheApi(response.clone(), ttl, {
         tags: putOpts.tags,
       });
-      sanitized.headers.set(STORED_AT, String(Date.now() - age * 1000));
+      sanitized.headers.set(STORED_AT, String(storedAt));
       const write = cache.put(req, sanitized);
       if (putOpts.waitUntil !== false)
         scheduleBackground(write, putOpts.execCtx);

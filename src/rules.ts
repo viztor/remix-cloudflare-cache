@@ -15,7 +15,7 @@
  *   `"user"`, `"tenant"`, `"segment"`, `"private"`).
  */
 
-import { getActiveUserEpoch } from "./context.ts";
+import { getRotatedEpoch } from "./context.ts";
 import {
   buildUserEpochSetCookie,
   DEFAULT_USER_EPOCH_COOKIE,
@@ -43,6 +43,7 @@ import type {
   CacheLife,
   CacheLifeProfileName,
   EdgePolicy,
+  PrerenderStrategy,
   VerifiedScopeIdentity,
 } from "./types.ts";
 import {
@@ -138,6 +139,10 @@ export type CacheRuleDefinition<
   kind: CacheRuleKind;
   /** Backing storage tier for this rule. */
   storage?: CacheRuleStorage;
+  /** False runs in place. True keeps the cached call for listed snapshots. Neither overrides an app-wide disable. */
+  edgeCache?: boolean;
+  /** For `prerender-and-r2` HTML: override the app's snapshot strategy. SWR uses this rule's `life` or `policy`. */
+  prerenderStrategy?: PrerenderStrategy;
   /** Auth & isolation scope. Defaults to `"public"`. */
   scope?: CacheRuleScope;
   /** Query parameter keying policy. Defaults to `{ mode: "all", stripTracking: true }`. */
@@ -245,6 +250,8 @@ export type EvaluatedCacheRule<TProps = Record<string, string>> = {
   matchedPattern: string | null;
   kind: CacheRuleKind;
   storage: CacheRuleStorage;
+  edgeCache?: boolean;
+  prerenderStrategy?: PrerenderStrategy;
   scope: CacheRuleScope;
   /** Hashed scope token (`"public"`, `"user-a1b2..."`, `"tenant-c3d4..."`, `"private"`). */
   scopeKey: string;
@@ -617,8 +624,11 @@ export function defineCacheRules<
           if (scope === "user" || scope === "tenant") {
             scopeEdgeTag = buildScopeEdgeTag(scope, scopeIdentity.id, secret);
           }
-          if (scopeIdentity.epoch && scopeIdentity.epoch.trim()) {
-            scopeEpoch = scopeIdentity.epoch.trim();
+          // Same-request rotations are newer than the original session claims.
+          const rotated = getRotatedEpoch(scope, scopeIdentity.id);
+          const resolvedEpoch = rotated ?? scopeIdentity.epoch?.trim();
+          if (resolvedEpoch) {
+            scopeEpoch = resolvedEpoch;
           } else if (scope === "user" && rule.epochCookie !== false) {
             const cookieName =
               typeof rule.epochCookie === "string"
@@ -626,15 +636,12 @@ export function defineCacheRules<
                 : DEFAULT_USER_EPOCH_COOKIE;
             const strictEpoch =
               rule.requireVerifiedEpoch ?? storage === "scoped-edge";
-            const activeEpoch = getActiveUserEpoch(scopeIdentity.id);
-            const verifiedEpoch =
-              activeEpoch ??
-              readVerifiedUserEpochOrNull(
-                request,
-                scopeIdentity.id,
-                secret,
-                cookieName
-              );
+            const verifiedEpoch = readVerifiedUserEpochOrNull(
+              request,
+              scopeIdentity.id,
+              secret,
+              cookieName
+            );
             if (verifiedEpoch) {
               scopeEpoch = verifiedEpoch;
             } else if (strictEpoch) {
@@ -742,6 +749,10 @@ export function defineCacheRules<
         matchedPattern: match.pattern,
         kind: rule.kind,
         storage,
+        ...(rule.edgeCache !== undefined && { edgeCache: rule.edgeCache }),
+        ...(rule.prerenderStrategy && {
+          prerenderStrategy: rule.prerenderStrategy,
+        }),
         scope,
         scopeKey,
         edgeScopeKey,
@@ -815,6 +826,9 @@ export function defineCacheRules<
     }
     const baseFields = {
       props: evaluated.props,
+      ...(evaluated.edgeCache !== undefined && {
+        edgeCache: evaluated.edgeCache,
+      }),
       cacheKey: evaluated.cacheKey,
       canonicalCacheUrl: evaluated.canonicalCacheUrl,
       ...(evaluated.scope === "public-ignore-auth"
@@ -884,7 +898,7 @@ export function defineCacheRules<
 /**
  * Convenience O(1) invalidator for a single user, tenant, or segment's cached
  * API slices (`targets: []` by default so it spends ZERO Workers Cache edge
- * purge budget while immediately invalidating L1 + R2 + PoP scoped caches).
+ * purge budget). Other isolates need durable marker checks or a new epoch.
  *
  * Uses non-reversible hashed scope tags (`scope:user-<hash>`) so raw user IDs,
  * emails, or tenant slugs are NEVER written into R2 `tags/v1/` object keys.

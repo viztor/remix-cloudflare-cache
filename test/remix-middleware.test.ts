@@ -36,8 +36,10 @@ import {
 import {
   buildScopeEdgeTag,
   buildUserEpochSetCookie,
+  cachedComponent,
   createSignedUserEpoch,
   getVerifiedScope,
+  isNoStore,
   jsonResponse,
   resetDataCache,
   resetTagManifest,
@@ -157,6 +159,123 @@ test("Cookie-Epoch signed expiring tokens reject expired timestamps and tampered
     verifySignedUserEpoch(`${n}.9999999999.${sig}`, "alice", secret, t0),
     null
   );
+});
+
+for (const disabled of ["enabled", "edgeCache"] as const) {
+  test(`a custom middleware classifier cannot override ${disabled}: false`, async () => {
+    resetDataCache();
+    let calls = 0;
+    const title = cachedComponent(
+      { name: "title", scope: "public" },
+      () => `Title ${++calls}`
+    );
+    let router!: ReturnType<typeof createMiniRemixRouter>;
+    const app = createCloudflareRemixApp({
+      [disabled]: false,
+      resolveProps: () => ({}),
+      rules: [],
+      htmlRouter: { fetch: (req) => router.fetch(req) },
+    });
+    router = createMiniRemixRouter(
+      app.createCacheMiddleware({ classify: () => "public-ui" }),
+      async (req, frame) =>
+        new Response(
+          new URL(req.url).pathname === "/page"
+            ? await frame(req, "/title")
+            : await title()
+        )
+    );
+    const { EdgeCache } = app.createEntrypoints(
+      createMockWorkerEntrypointBase()
+    );
+    const runtime = createMockWorkersCacheRuntime({
+      module: { default: app, EdgeCache },
+      env: {},
+    });
+    for (let i = 1; i <= 2; i++) {
+      const res = await runtime.fetch(new Request("https://shop.example/page"));
+      assert.equal(await res.text(), `Title ${disabled === "enabled" ? i : 1}`);
+    }
+    await runtime.flush();
+    assert.equal(runtime.stats("EdgeCache").misses, 0);
+  });
+}
+
+test("app middleware verifies in-place child frames independently of the parent and reuses their browser partition", async () => {
+  resetDataCache();
+  let renders = 0;
+  let checks = 0;
+  let epoch = "rev1";
+  const saved = cachedComponent(
+    { name: "saved-panel", scope: "user" },
+    () => `${getVerifiedScope()?.id ?? "guest"}:${++renders}`
+  );
+  let router!: ReturnType<typeof createMiniRemixRouter>;
+  const app = createCloudflareRemixApp({
+    resolveProps: () => ({}),
+    rules: [
+      {
+        name: "account",
+        kind: "html",
+        scope: "tenant",
+        storage: "private",
+        match: "/account",
+        resolveScope: () => ({ id: "tenant", epoch: "org1" }),
+      },
+      {
+        name: "saved",
+        kind: "frame",
+        scope: "user",
+        storage: "private",
+        match: "/frames/saved",
+        resolveScope: ({ request }) => {
+          checks++;
+          return request.headers.get("cookie") === "sid=1"
+            ? { id: "alice", epoch }
+            : null;
+        },
+      },
+    ],
+    htmlRouter: { fetch: (req) => router.fetch(req) },
+  });
+  router = createMiniRemixRouter(
+    app.createCacheMiddleware(),
+    async (req, frame) => {
+      if (new URL(req.url).pathname === "/account") {
+        const panel = await frame(req, "/frames/saved", "saved");
+        assert.equal(getVerifiedScope()?.id, "tenant");
+        assert.ok(isNoStore());
+        return new Response(panel);
+      }
+      return new Response(await saved());
+    }
+  );
+  const { EdgeCache } = app.createEntrypoints(createMockWorkerEntrypointBase());
+  const runtime = createMockWorkersCacheRuntime({
+    module: { default: app, EdgeCache },
+    env: {},
+  });
+  const get = async (path: string, cookie = "sid=1") => {
+    const res = await runtime.fetch(
+      new Request(`https://shop.example${path}`, {
+        headers: {
+          cookie,
+          ...(path.startsWith("/frames/") && { "x-remix-frame": "true" }),
+        },
+      })
+    );
+    assert.match(res.headers.get("cache-control") ?? "", /private.*no-store/);
+    return res.text();
+  };
+  assert.equal(await get("/account"), "alice:1");
+  assert.equal(await get("/frames/saved"), "alice:1");
+  assert.equal(await get("/account", "expired"), "guest:2");
+  assert.equal(await get("/frames/saved", "expired"), "guest:3");
+  epoch = "rev2";
+  assert.equal(await get("/account"), "alice:4");
+  await runtime.flush();
+  assert.equal(checks, 5);
+  assert.equal(runtime.stats("EdgeCache").misses, 0);
 });
 
 test("createRemixCacheMiddleware at index 0 intercepts SSR frames, prevents X-Remix-Target collisions, strips X-Remix-Top-Frame-Src, propagates POST->render() epochs via ALS, and guards missing/expired cookies", async () => {

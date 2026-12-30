@@ -31,8 +31,9 @@ import {
   REMIX_CACHE_INTERNAL_VERSION_PROP,
   resolveEntrypointFetcher,
 } from "./cloudflare-entrypoints.ts";
-import { getActiveScopeEpoch, getActiveUserEpoch } from "./context.ts";
+import { getRotatedEpoch, noStore, runWithCacheContext } from "./context.ts";
 import { buildCanonicalCacheUrl } from "./gateway.ts";
+import { forbidsStorage } from "./http-utils.ts";
 import {
   buildScopeEdgeTag,
   DEFAULT_USER_EPOCH_COOKIE,
@@ -126,6 +127,56 @@ export type EdgeFrameResolverOptions<
   streamBody?: boolean;
 };
 
+function sameOriginFrame(src: string, origin: string): URL {
+  const url = new URL(src, origin);
+  if (url.origin !== origin) {
+    throw new Error(
+      `createEdgeFrameResolver: cross-origin frame "${url.origin}" is not allowed (expected "${origin}").`
+    );
+  }
+  return url;
+}
+
+function frameRequest(parent: Request, url: URL, target?: string): Request {
+  const headers = new Headers(parent.headers);
+  headers.set("x-remix-frame", "true");
+  headers.set("accept", "text/html");
+  // A parent validator, body length or byte range never describes its child.
+  for (const name of [
+    "if-none-match",
+    "if-modified-since",
+    "if-match",
+    "if-unmodified-since",
+    "if-range",
+    "range",
+    "content-length",
+    "content-type",
+    "x-remix-top-frame-src",
+  ])
+    headers.delete(name);
+  if (target?.trim())
+    headers.set("x-remix-target", target.trim().slice(0, 128));
+  else headers.delete("x-remix-target");
+  return new Request(url, { headers });
+}
+
+async function frameBody(res: Response, stream: boolean) {
+  return stream && res.body ? res.body : res.text();
+}
+
+/** The app already has a full router. Classify its actual child request exactly once. */
+export function createRouterFrameResolver(
+  parent: Request,
+  dispatch: (req: Request) => Promise<Response> | Response,
+  stream = true
+): RemixResolveFrameFn {
+  const { origin } = new URL(parent.url);
+  return async (src, target) => {
+    const req = frameRequest(parent, sameOriginFrame(src, origin), target);
+    return frameBody(await dispatch(req), stream);
+  };
+}
+
 /**
  * Create a Remix 3 `resolveFrame(src, target, context)` handler backed by
  * Cloudflare `ctx.exports.EdgeCache`.
@@ -172,13 +223,9 @@ export function createEdgeFrameResolver<
           null
         : null;
 
-  const returnBody = async (
-    res: Response
-  ): Promise<string | ReadableStream<Uint8Array>> => {
-    if (streamBody && res.body) {
-      return res.body;
-    }
-    return await res.text();
+  const returnBody = (res: Response) => {
+    if (!res.ok || forbidsStorage(res.headers)) noStore();
+    return frameBody(res, streamBody);
   };
 
   return async (
@@ -186,13 +233,7 @@ export function createEdgeFrameResolver<
     target?: string,
     _context?: RemixResolveFrameContext
   ): Promise<string | ReadableStream<Uint8Array>> => {
-    const frameUrl = new URL(src, parentUrl.origin);
-    // Security guardrail matching Remix 3 default resolver: never SSRF cross-origin URLs.
-    if (frameUrl.origin !== parentUrl.origin) {
-      throw new Error(
-        `createEdgeFrameResolver: cross-origin frame "${frameUrl.origin}" is not allowed (expected "${parentUrl.origin}").`
-      );
-    }
+    const frameUrl = sameOriginFrame(src, parentUrl.origin);
 
     const policy = await options.classifyFrame(frameUrl, {
       src,
@@ -200,25 +241,31 @@ export function createEdgeFrameResolver<
       parentRequest: options.parentRequest,
       env: options.env,
     });
+    // These bytes become part of the caller's document, even on an edge hit.
+    if (policy.scope !== "public") noStore();
 
     const cleanTarget = target?.trim() ? target.trim().slice(0, 128) : null;
 
-    const buildFallbackRequest = (): Request => {
-      const headers = new Headers(options.parentRequest.headers);
-      headers.set("x-remix-frame", "true");
-      headers.set("accept", "text/html");
-      headers.delete("range");
-      headers.delete("x-remix-top-frame-src");
-      if (cleanTarget) {
-        headers.set("x-remix-target", cleanTarget);
-      } else {
-        headers.delete("x-remix-target");
-      }
-      return new Request(frameUrl.toString(), { method: "GET", headers });
+    // A local router runs in the caller's isolate. Give it only the identity
+    // verified for this frame, never the page's identity or session memo.
+    const fallback = async (
+      request = frameRequest(options.parentRequest, frameUrl, target),
+      verifiedScope: VerifiedScopeIdentity | null = null
+    ) => {
+      const response = await runWithCacheContext(
+        {
+          verifiedScope,
+          execCtx: options.ctx,
+          runtimeEnv: options.env,
+          buildVersion: options.versionId,
+        },
+        () => options.fallbackFetch(request)
+      );
+      return returnBody(response);
     };
 
     if (policy.scope === "uncached") {
-      return returnBody(await options.fallbackFetch(buildFallbackRequest()));
+      return fallback();
     }
 
     const secret = resolveSecret();
@@ -241,12 +288,13 @@ export function createEdgeFrameResolver<
         : {}),
     };
 
+    let verified: VerifiedScopeIdentity | null = null;
     if (policy.scope === "public") {
       enrichedProps[REMIX_CACHE_INTERNAL_LANE_PROP] = "frame-public";
     } else if (policy.scope === "segment") {
       const cleanId = policy.id.trim();
       if (!cleanId) {
-        return returnBody(await options.fallbackFetch(buildFallbackRequest()));
+        return fallback();
       }
       const cohortKey = hashScopeIdentifier("segment", cleanId, secret);
       enrichedProps[REMIX_CACHE_INTERNAL_LANE_PROP] = "frame-public";
@@ -261,11 +309,11 @@ export function createEdgeFrameResolver<
       const cleanId = rawId?.trim() || null;
       if (!cleanId) {
         // Fail closed: unauthenticated caller runs uncached fallback directly.
-        return returnBody(await options.fallbackFetch(buildFallbackRequest()));
+        return fallback();
       }
 
       const channel = policy.channel?.trim() || "default";
-      const activeScopeEpoch = getActiveScopeEpoch(cleanId, channel);
+      const activeScopeEpoch = getRotatedEpoch(policy.scope, cleanId, channel);
       let rawEpoch =
         activeScopeEpoch ?? (policy.epoch?.trim() || auth?.epoch?.trim() || "");
       if (!rawEpoch) {
@@ -274,23 +322,18 @@ export function createEdgeFrameResolver<
             typeof options.epochCookie === "string"
               ? options.epochCookie
               : DEFAULT_USER_EPOCH_COOKIE;
-          const activeEpoch = getActiveUserEpoch(cleanId);
-          const verified =
-            activeEpoch ??
-            readVerifiedUserEpochOrNull(
-              options.parentRequest,
-              cleanId,
-              secret,
-              cookieName
-            );
-          if (!verified) {
+          const cookieEpoch = readVerifiedUserEpochOrNull(
+            options.parentRequest,
+            cleanId,
+            secret,
+            cookieName
+          );
+          if (!cookieEpoch) {
             // Never cache under a static `"0"` fallback when the signed epoch
             // cookie is missing or expired (prevents post-mutation downgrade).
-            return returnBody(
-              await options.fallbackFetch(buildFallbackRequest())
-            );
+            return fallback();
           }
-          rawEpoch = verified;
+          rawEpoch = cookieEpoch;
         } else {
           rawEpoch = "0";
         }
@@ -302,10 +345,11 @@ export function createEdgeFrameResolver<
         `${cleanId}:${epoch}`,
         secret
       );
-      const verified: VerifiedScopeIdentity = {
+      verified = {
         scope: policy.scope,
         id: cleanId,
-        epoch,
+        epoch: rawEpoch,
+        ...(channel !== "default" ? { channel } : {}),
         scopeKey,
         edgeTag: buildScopeEdgeTag(policy.scope, cleanId, secret),
       };
@@ -314,16 +358,7 @@ export function createEdgeFrameResolver<
       enrichedProps[REMIX_CACHE_INTERNAL_SCOPE_IDENTITY_PROP] = verified;
     }
 
-    const fetcher = resolveEntrypointFetcher(
-      options.ctx,
-      edgeName,
-      enrichedProps
-    );
-    if (!fetcher) {
-      return returnBody(await options.fallbackFetch(buildFallbackRequest()));
-    }
-
-    // Never forward Cookie, Authorization, Range, or X-Remix-Top-Frame-Src into `EdgeCache`!
+    // Use the same credential-free request for local and edge rendering.
     const cleanHeaders: Record<string, string> = {
       "x-remix-frame": "true",
       accept: "text/html",
@@ -335,6 +370,16 @@ export function createEdgeFrameResolver<
       method: "GET",
       headers: cleanHeaders,
     });
+    const fetcher = resolveEntrypointFetcher(
+      options.ctx,
+      edgeName,
+      enrichedProps
+    );
+    if (!fetcher) {
+      return policy.scope === "segment"
+        ? fallback()
+        : fallback(cleanReq, verified);
+    }
     const canonicalKey = buildCanonicalCacheUrl(cleanReq);
     const cachedRes = await fetcher.fetch(cleanReq, {
       cf: { cacheKey: canonicalKey },

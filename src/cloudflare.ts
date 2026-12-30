@@ -277,6 +277,7 @@ export {
   serveHtmlWithStore,
 } from "./html-store.ts";
 export type { HtmlStoreOptions } from "./html-store.ts";
+export type { StaticDeliveryOptions } from "./static-delivery.ts";
 
 export {
   buildR2ApiKey,
@@ -436,6 +437,7 @@ export type {
   EdgeInvalidatorMap,
   EdgePolicy,
   ExecutionContextLike,
+  PrerenderStrategy,
   R2BucketLike,
   R2ObjectLike,
   ResponseStoreStatus,

@@ -11,6 +11,12 @@ import type {
   WorkerEntrypointConstructorLike,
   WorkerEntrypointContextLike,
 } from "./cloudflare-entrypoints.ts";
+import {
+  forbidsStorage,
+  parseCacheDurations,
+  parseCsvTokens,
+  upstreamAge,
+} from "./http-utils.ts";
 import type {
   D1DatabaseLike,
   D1SessionLike,
@@ -471,6 +477,7 @@ type SimulatedCacheEntry = {
   stale: boolean;
   storedAt: number;
   maxAgeSec: number;
+  vary: [string, string | null][];
 };
 
 export type MockEntrypointCacheStats = {
@@ -502,17 +509,6 @@ export type MockWorkersCacheRuntime<TEnv> = {
   readonly env: TEnv;
 };
 
-function parseMaxAgeFromHeader(header: string | null): number | null {
-  if (!header) return null;
-  const lower = header.toLowerCase();
-  if (lower.includes("no-store") || lower.includes("private")) return null;
-  const sMax = /(?:^|,\s*)s-maxage=(\d+)/.exec(lower);
-  if (sMax) return Number(sMax[1]);
-  const max = /(?:^|,\s*)max-age=(\d+)/.exec(lower);
-  if (max) return Number(max[1]);
-  return null;
-}
-
 function isCacheableEdgeResponse(res: Response): {
   cacheable: boolean;
   maxAgeSec: number;
@@ -520,15 +516,16 @@ function isCacheableEdgeResponse(res: Response): {
   if (res.status !== 200 && res.status !== 301 && res.status !== 308) {
     return { cacheable: false, maxAgeSec: 0 };
   }
-  if (res.headers.has("set-cookie")) {
+  if (forbidsStorage(res.headers)) {
     return { cacheable: false, maxAgeSec: 0 };
   }
   const cfCdn = res.headers.get("cloudflare-cdn-cache-control");
   const cdn = res.headers.get("cdn-cache-control");
   const cc = res.headers.get("cache-control");
   const effective = cfCdn ?? cdn ?? cc;
-  const maxAgeSec = parseMaxAgeFromHeader(effective);
-  if (maxAgeSec === null || maxAgeSec <= 0) {
+  const maxAgeSec =
+    parseCacheDurations(effective ?? "").maxAge - upstreamAge(res.headers);
+  if (!Number.isFinite(maxAgeSec) || maxAgeSec <= 0) {
     return { cacheable: false, maxAgeSec: 0 };
   }
   return { cacheable: true, maxAgeSec };
@@ -714,12 +711,21 @@ export function createMockWorkersCacheRuntime<TEnv>(options: {
             const effectiveKey = fetchInit?.cf?.cacheKey ?? request.url;
             const cacheKey = `${method}:${propsPartition}:${effectiveKey}`;
             const cached = store.get(cacheKey);
-            if (cached) {
+            if (
+              cached &&
+              cached.vary.every(
+                ([field, value]) => request.headers.get(field) === value
+              )
+            ) {
               const ageSec = (Date.now() - cached.storedAt) / 1000;
               if (!cached.stale && ageSec < cached.maxAgeSec) {
                 stat.hits += 1;
                 const headers = new Headers(cached.headers);
                 headers.set("cf-cache-status", "HIT");
+                headers.set(
+                  "age",
+                  String(Math.floor(ageSec) + upstreamAge(headers))
+                );
                 return new Response(
                   method === "HEAD" ? null : new Uint8Array(cached.body),
                   {
@@ -736,6 +742,7 @@ export function createMockWorkersCacheRuntime<TEnv>(options: {
 
             stat.misses += 1;
             const fresh = await instance.fetch(request);
+            const storedAt = Date.now();
             const { cacheable, maxAgeSec } = isCacheableEdgeResponse(fresh);
             const rawBytes =
               method === "HEAD"
@@ -757,8 +764,12 @@ export function createMockWorkersCacheRuntime<TEnv>(options: {
                 url: effectiveKey,
                 tags: new Set(tagList),
                 stale: false,
-                storedAt: Date.now(),
+                storedAt,
                 maxAgeSec,
+                vary: parseCsvTokens(fresh.headers.get("vary")).map((field) => [
+                  field,
+                  request.headers.get(field),
+                ]),
               });
             }
 

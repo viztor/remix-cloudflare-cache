@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 
-import { beforeEach, test } from "vite-plus/test";
+import { beforeEach, onTestFinished, test, vi } from "vite-plus/test";
 
 import {
   cachedFetch,
   resetFetchCache,
   serveApiWithStore,
   serveHtmlWithStore,
+  serveScopedApiWithStore,
 } from "../src/cloudflare.ts";
 import {
   cacheLife,
   cacheTag,
+  cached,
   cachedLoader,
+  defineCacheRules,
   evaluateTagState,
   getCollectedTags,
   getEffectiveCacheLife,
@@ -19,6 +22,7 @@ import {
   noStore,
   readDataCache,
   readTagManifestSnapshot,
+  type R2RevalidationEvent,
   resetDataCache,
   resetTagManifest,
   revalidateTag,
@@ -67,10 +71,14 @@ function store(kind: "html" | "api", fault?: "bucket" | "manifest") {
       queued.push("refresh");
     },
   };
-  async function read(render: () => Promise<Response>, init?: RequestInit) {
+  async function read(
+    render: () => Promise<Response>,
+    init?: RequestInit,
+    force = false
+  ) {
     const request = new Request("https://example.org/catalog", init);
     const response = await runWithCacheContext(
-      { isolated: true, execCtx: wait.ctx },
+      { isolated: true, execCtx: wait.ctx, isOnDemandRevalidate: force },
       () =>
         kind === "html"
           ? serveHtmlWithStore(request, options, render)
@@ -104,6 +112,854 @@ function store(kind: "html" | "api", fault?: "bucket" | "manifest") {
 const unavailable = async () => page("offline", { status: 503 });
 
 for (const kind of ["html", "api"] as const) {
+  test(`${kind}: edge-only renders cannot repopulate the edge after a forced render`, async () => {
+    const started = createGate();
+    const release = createGate();
+    const request = new Request("https://example.org/catalog");
+    const options = {
+      cacheKey: "catalog",
+      policyFor: () => ({
+        freshSec: 60,
+        staleSec: 0,
+        staleIfErrorSec: 0,
+        browser: "public, max-age=0",
+      }),
+    };
+    const get = (force: boolean) =>
+      runWithCacheContext(
+        { isolated: true, isOnDemandRevalidate: force },
+        () => {
+          const render = async () => {
+            if (force) return page("fresh");
+            started.resolve();
+            await release.promise;
+            return page("old");
+          };
+          return kind === "api"
+            ? serveApiWithStore(
+                request,
+                { ...options, mode: "edge-only" },
+                render
+              )
+            : serveHtmlWithStore(request, options, render);
+        }
+      );
+    const old = get(false);
+    await started.promise;
+    try {
+      const fresh = await get(true);
+      assert.equal(await fresh.text(), "fresh");
+      assert.match(fresh.headers.get("cdn-cache-control") ?? "", /max-age=60/);
+    } finally {
+      release.resolve();
+    }
+    const late = await old;
+    assert.equal(await late.text(), "old");
+    assert.match(late.headers.get("cache-control") ?? "", /no-store/);
+    assert.equal(late.headers.has("cdn-cache-control"), false);
+  });
+}
+
+test("forced rendering bypasses native subrequest cache settings without disabling the parent", async () => {
+  await runWithCacheContext(
+    { isolated: true, isOnDemandRevalidate: true },
+    async () => {
+      const response = await cachedFetch("https://example.org/catalog", {
+        strategy: "cf-edge",
+        cf: { cacheTtlByStatus: { "200-299": 60 } },
+        fetchImpl: async (_, init) => {
+          assert.equal(init?.cache, "no-store");
+          assert.equal(Object.hasOwn(init ?? {}, "cf"), false);
+          return new Response("fresh");
+        },
+      });
+      assert.equal(await response.text(), "fresh");
+      assert.equal(isNoStore(), false);
+    }
+  );
+});
+
+for (const kind of [
+  "html",
+  "api",
+  "scoped-r2",
+  "scoped-cache-api",
+  "data",
+  "cached",
+  "tiered",
+  "workers-cache-api",
+] as const) {
+  for (const phase of ["cold", "SWR"] as const) {
+    if (
+      phase === "SWR" &&
+      (kind === "workers-cache-api" || kind === "scoped-cache-api")
+    )
+      continue;
+    test(`${kind}: an older ${phase} fill cannot overwrite a forced render on a frozen clock`, async () => {
+      const advance = useClock();
+      const started = createGate();
+      const release = createGate();
+      const r2 = createMockR2Bucket();
+      const local = createMockCacheApi();
+      const request = new Request("https://example.org/catalog");
+      const policy = {
+        freshSec: 60,
+        staleSec: 60,
+        staleIfErrorSec: 0,
+        browser: "max-age=0",
+      };
+      const rule = defineCacheRules([
+        {
+          name: "catalog",
+          match: "/catalog",
+          kind: "api",
+          scope: "tenant",
+          storage: kind === "scoped-cache-api" ? kind : "scoped-r2",
+          policy,
+          resolveScope: () => ({ id: "tenant" }),
+        },
+      ]).evaluate(request, {}, {});
+      const options = { cacheKey: "catalog", policyFor: () => policy };
+      const warm = phase === "SWR";
+      let calls = warm ? -1 : 0;
+      const load = async () => {
+        const id = ++calls;
+        if (id === 1) {
+          started.resolve();
+          await release.promise;
+        }
+        return String(id);
+      };
+      const render = async () => page(await load());
+      const getCached = cached(["catalog"], load, { revalidate: 60, swr: 60 });
+      const life = { revalidate: 60, expire: 120, stale: 0 };
+      async function get(force = false) {
+        const wait = createWaitUntilCollector();
+        const readBody = async (response: Response) => {
+          const body = await response.text();
+          if (body === "1") {
+            assert.match(
+              response.headers.get("cache-control") ?? "",
+              /no-store/
+            );
+            assert.equal(response.headers.has("cdn-cache-control"), false);
+          }
+          return body;
+        };
+        const result = await runWithCacheContext(
+          {
+            isolated: true,
+            execCtx: wait.ctx,
+            r2: r2.bucket,
+            sharedCache: local.cache,
+            isOnDemandRevalidate: force,
+          },
+          async () => {
+            switch (kind) {
+              case "data":
+                return readDataCache("catalog", load, { life });
+              case "cached":
+                return getCached();
+              case "tiered":
+              case "workers-cache-api":
+                return (
+                  await cachedFetch(request.url, {
+                    strategy: kind,
+                    life,
+                    fetchImpl: render,
+                  })
+                ).text();
+              case "html":
+                return readBody(
+                  await serveHtmlWithStore(request, options, render)
+                );
+              case "api":
+                return readBody(
+                  await serveApiWithStore(
+                    request,
+                    { ...options, mode: "edge-and-r2" },
+                    render
+                  )
+                );
+              default:
+                return readBody(
+                  await serveScopedApiWithStore(request, rule, {}, render)
+                );
+            }
+          }
+        );
+        await wait.flush();
+        return result;
+      }
+      if (warm) {
+        assert.equal(await get(), "0");
+        advance(60_000);
+      }
+      const old = get();
+      await started.promise;
+      try {
+        assert.equal(await get(true), "2");
+      } finally {
+        release.resolve();
+      }
+      assert.equal(await old, warm ? "0" : "1");
+      assert.equal(await get(), "2");
+      assert.equal(calls, 2);
+      const writes = warm ? 2 : 1;
+      assert.equal(
+        r2.stats.puts,
+        kind === "workers-cache-api" || kind === "scoped-cache-api" ? 0 : writes
+      );
+      assert.equal(
+        local.stats.puts,
+        kind === "html" || kind === "api" || kind === "scoped-r2" ? 0 : writes
+      );
+    });
+  }
+}
+
+for (const kind of [
+  "data",
+  "cached",
+  "workers-cache-api",
+  "tiered",
+  "scoped-r2",
+  "scoped-cache-api",
+] as const) {
+  test(`${kind}: a hit delayed by tag validation cannot seed another cache after a forced render`, async () => {
+    useClock();
+    const r2 = createMockR2Bucket();
+    const local = createMockCacheApi();
+    const wait = createWaitUntilCollector();
+    const request = new Request("https://example.org/catalog");
+    const tags = ["catalog"];
+    const rule = defineCacheRules([
+      {
+        name: "catalog",
+        match: "/catalog",
+        kind: "api",
+        scope: "tenant",
+        storage: kind === "scoped-cache-api" ? kind : "scoped-r2",
+        life: "minutes",
+        tags,
+        privateBrowserMaxAgeSec: 30,
+        resolveScope: () => ({ id: "tenant" }),
+      },
+    ]).evaluate(request, {}, {});
+    let calls = 0;
+    const load = async () => String(++calls);
+    const render = async () => new Response(await load());
+    const readCached = cached(["catalog"], load, { revalidate: 60, tags });
+    const get = async (force = false) => {
+      const result = await runWithCacheContext(
+        {
+          isolated: true,
+          r2: r2.bucket,
+          sharedCache: local.cache,
+          execCtx: wait.ctx,
+          isOnDemandRevalidate: force,
+        },
+        async () => {
+          if (kind === "scoped-cache-api" || kind === "scoped-r2") {
+            const response = await serveScopedApiWithStore(
+              request,
+              rule,
+              {},
+              render
+            );
+            return [
+              await response.text(),
+              response.headers.get("cache-control")?.includes("no-store"),
+            ];
+          }
+          const value =
+            kind === "data"
+              ? await readDataCache("catalog", load, { life: "minutes", tags })
+              : kind === "cached"
+                ? await readCached()
+                : await (
+                    await cachedFetch(request.url, {
+                      strategy: kind,
+                      tags,
+                      life: "minutes",
+                      tagManifest: r2.bucket,
+                      fetchImpl: render,
+                    })
+                  ).text();
+          return [value, isNoStore()];
+        }
+      );
+      await wait.flush();
+      return result;
+    };
+    assert.deepEqual(await get(), ["1", false]);
+    resetTagManifest();
+    const started = createGate();
+    const release = createGate();
+    const read = r2.bucket.get.bind(r2.bucket);
+    r2.bucket.get = async (key) => {
+      const result = await read(key);
+      if (!result) {
+        started.resolve();
+        await release.promise;
+      }
+      return result;
+    };
+    const old = get();
+    await started.promise;
+    try {
+      assert.deepEqual(await get(true), ["2", false]);
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(await old, ["1", true]);
+    assert.deepEqual(await get(), ["2", false]);
+    assert.equal(calls, 2);
+  });
+}
+
+test("a Cache API fetch cannot serve a hit that ages out during tag validation", async () => {
+  const advance = useClock();
+  const wait = createWaitUntilCollector();
+  const manifest = createMockR2Bucket();
+  const local = createMockCacheApi();
+  let calls = 0;
+  const get = async () => {
+    const response = await runWithCacheContext(
+      { isolated: true, execCtx: wait.ctx, sharedCache: local.cache },
+      () =>
+        cachedFetch("https://example.org/catalog", {
+          strategy: "workers-cache-api",
+          ttlSec: 1,
+          tags: ["catalog"],
+          tagManifest: manifest.bucket,
+          fetchImpl: async () => new Response(String(++calls)),
+        })
+    );
+    await wait.flush();
+    return response.text();
+  };
+  assert.equal(await get(), "1");
+  advance(900);
+  resetTagManifest();
+  const read = manifest.bucket.get.bind(manifest.bucket);
+  manifest.bucket.get = async (key) => {
+    advance(100);
+    return read(key);
+  };
+  assert.equal(await get(), "2");
+});
+
+for (const strategy of ["tiered", "workers-cache-api"] as const) {
+  test(`${strategy}: origin time and upstream Age count once, including during payload evaluation`, async () => {
+    const advance = useClock();
+    const wait = createWaitUntilCollector();
+    const local = createMockCacheApi();
+    const r2 = createMockR2Bucket();
+    let calls = 0;
+    const read = async (delay: number) => {
+      const result = await runWithCacheContext(
+        {
+          isolated: true,
+          sharedCache: local.cache,
+          execCtx: wait.ctx,
+          r2: r2.bucket,
+        },
+        async () => {
+          const response = await cachedFetch("https://example.org/price", {
+            strategy,
+            life: { revalidate: 3, expire: 3 },
+            fetchImpl: async () => {
+              if (strategy === "workers-cache-api") advance(delay);
+              return new Response(String(++calls), { headers: { age: "1" } });
+            },
+            decidePolicy:
+              strategy === "tiered"
+                ? async () => {
+                    advance(delay);
+                    return { revalidate: 3 };
+                  }
+                : undefined,
+          });
+          return [
+            await response.text(),
+            response.headers.get("age"),
+            getEffectiveCacheLife()?.revalidate,
+            isNoStore(),
+          ];
+        }
+      );
+      await wait.flush();
+      return result;
+    };
+    assert.deepEqual(await read(1000), ["1", "2", 1, false]);
+    advance(999);
+    assert.deepEqual(await read(0), ["1", "2", 0, true]);
+    advance(1);
+    assert.deepEqual(await read(2000), ["2", "3", undefined, true]);
+    assert.equal(local.stats.puts, 1);
+    assert.equal(r2.stats.puts, strategy === "tiered" ? 1 : 0);
+  });
+}
+
+for (const kind of ["workers-cache-api", "scoped-cache-api"] as const) {
+  test(`${kind}: a delayed caches.open cannot dispatch a superseded write`, async () => {
+    useClock();
+    const local = createMockCacheApi();
+    const started = createGate();
+    const release = createGate();
+    let delay = false;
+    vi.stubGlobal("caches", {
+      async open() {
+        if (delay) {
+          delay = false;
+          started.resolve();
+          await release.promise;
+        }
+        return local.cache;
+      },
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const request = new Request("https://example.org/stock");
+    const rule = defineCacheRules([
+      {
+        name: "stock",
+        match: "/stock",
+        kind: "api",
+        scope: "tenant",
+        storage: "scoped-cache-api",
+        life: "minutes",
+        privateBrowserMaxAgeSec: 30,
+        resolveScope: () => ({ id: "tenant" }),
+      },
+    ]).evaluate(request, {}, {});
+    let calls = 0;
+    const read = async (force = false) => {
+      const wait = createWaitUntilCollector();
+      const result = await runWithCacheContext(
+        { isolated: true, execCtx: wait.ctx, isOnDemandRevalidate: force },
+        async () => {
+          const render = async () => {
+            delay = ++calls === 1;
+            return new Response(String(calls));
+          };
+          const response =
+            kind === "scoped-cache-api"
+              ? await serveScopedApiWithStore(request, rule, {}, render)
+              : await cachedFetch(request.url, {
+                  strategy: kind,
+                  cacheName: "stock",
+                  fetchImpl: render,
+                });
+          return [
+            await response.text(),
+            kind === "scoped-cache-api"
+              ? response.headers.get("cache-control")?.includes("no-store")
+              : isNoStore(),
+          ];
+        }
+      );
+      await wait.flush();
+      return result;
+    };
+    const old = read();
+    await started.promise;
+    try {
+      assert.deepEqual(await read(true), ["2", false]);
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(await old, ["1", true]);
+    assert.deepEqual(await read(), ["2", false]);
+    assert.equal(local.stats.puts, 1);
+    assert.equal(calls, 2);
+  });
+}
+
+for (const kind of ["html", "api", "scoped", "data"] as const) {
+  for (const cause of ["purge", "invalidate", "slow refresh"] as const) {
+    test(`${kind}: unchanged on-demand output renews R2 after ${cause}`, async () => {
+      const advance = useClock();
+      const r2 = createMockR2Bucket();
+      const manifest = kind === "data" ? r2 : createMockR2Bucket();
+      const wait = createWaitUntilCollector();
+      const events: R2RevalidationEvent[] = [];
+      const request = new Request("https://example.org/catalog");
+      const policy = {
+        freshSec: 10,
+        staleSec: 0,
+        staleIfErrorSec: 0,
+        browser: "max-age=0",
+      };
+      const evaluated = defineCacheRules([
+        {
+          name: "catalog",
+          match: "/catalog",
+          kind: "api",
+          scope: "tenant",
+          storage: "scoped-r2",
+          policy,
+          tags: ["catalog"],
+          resolveScope: () => ({ id: "tenant" }),
+        },
+      ]).evaluate(request, {}, {});
+      const refresh = {
+        skipWriteIfUnchangedWhenFresh: true,
+        onRevalidated(event: R2RevalidationEvent) {
+          events.push(event);
+        },
+      };
+      const options = {
+        ...refresh,
+        cacheKey: "catalog",
+        policyFor: () => policy,
+        tagsFor: () => ["catalog"],
+        tagManifest: manifest.bucket,
+      };
+      let calls = 0;
+      async function read(force = false) {
+        const load = async () => {
+          calls++;
+          if (force && cause === "slow refresh") advance(200);
+          return "same";
+        };
+        const render = async () => page(await load());
+        const value = await runWithCacheContext(
+          {
+            isolated: true,
+            r2: r2.bucket,
+            sharedCache: false,
+            execCtx: wait.ctx,
+            isOnDemandRevalidate: force,
+          },
+          async () => {
+            if (kind === "data")
+              return readDataCache("catalog", load, {
+                ...refresh,
+                l1: false,
+                tags: ["catalog"],
+                ttlMs: 10_000,
+              });
+            const response =
+              kind === "html"
+                ? await serveHtmlWithStore(request, options, render)
+                : kind === "api"
+                  ? await serveApiWithStore(
+                      request,
+                      { ...options, mode: "edge-and-r2" },
+                      render
+                    )
+                  : await serveScopedApiWithStore(
+                      request,
+                      evaluated,
+                      options,
+                      render
+                    );
+            return response.text();
+          }
+        );
+        await wait.flush();
+        assert.equal(value, "same");
+      }
+      await read();
+      if (cause === "slow refresh") advance(9900);
+      else
+        await revalidateTag("catalog", {
+          mode: cause,
+          graceMs: 5000,
+          store: manifest.bucket,
+        });
+      resetTagManifest();
+      await read(true);
+      resetTagManifest();
+      await read();
+      assert.deepEqual(
+        events.map(({ changed, skippedWrite }) => [changed, skippedWrite]),
+        [
+          [true, false],
+          [false, false],
+        ]
+      );
+      assert.equal(calls, 2);
+    });
+  }
+}
+
+for (const storage of ["scoped-cache-api", "scoped-r2"] as const) {
+  test(`${storage}: upstream Age and CDN limits survive private response stamping`, async () => {
+    const advance = useClock();
+    const wait = createWaitUntilCollector();
+    const r2 = createMockR2Bucket();
+    const local = createMockCacheApi();
+    const request = new Request("https://example.org/profile");
+    const evaluation = defineCacheRules([
+      {
+        name: "profile",
+        match: "/profile",
+        kind: "api",
+        scope: "tenant",
+        storage,
+        life: "hours",
+        resolveScope: () => ({ id: "tenant" }),
+      },
+    ]).evaluate(request, {}, {});
+    let calls = 0;
+    async function read() {
+      const res = await runWithCacheContext(
+        {
+          isolated: true,
+          execCtx: wait.ctx,
+          r2: r2.bucket,
+          sharedCache: local.cache,
+        },
+        () =>
+          serveScopedApiWithStore(
+            request,
+            evaluation,
+            {},
+            async () =>
+              new Response(String(++calls), {
+                headers: {
+                  age: "2",
+                  "cdn-cache-control": "public, max-age=5, must-revalidate",
+                },
+              })
+          )
+      );
+      await wait.flush();
+      assert.equal(res.headers.has("cdn-cache-control"), false);
+      return [await res.text(), res.headers.get("age")];
+    }
+    assert.deepEqual(await read(), ["1", "2"]);
+    advance(2000);
+    assert.deepEqual(await read(), ["1", "4"]);
+    advance(1000);
+    assert.deepEqual(await read(), ["2", "2"]);
+  });
+}
+
+for (const kind of ["html", "api"] as const) {
+  test(`${kind}: an old R2 read cannot seed the edge after forced regeneration`, async () => {
+    useClock();
+    const s = store(kind);
+    await s.prime();
+    const started = createGate();
+    const release = createGate();
+    const read = s.r2.bucket.get.bind(s.r2.bucket);
+    s.r2.bucket.get = async (key) => {
+      const hit = await read(key);
+      started.resolve();
+      await release.promise;
+      return hit;
+    };
+    const old = s.read(unavailable);
+    await started.promise;
+    try {
+      const forced = await s.read(async () => page("new"), undefined, true);
+      assert.equal(await forced.text(), "new");
+    } finally {
+      release.resolve();
+    }
+    const result = await old;
+    assert.equal(await result.text(), "old");
+    assert.match(result.headers.get("cache-control") ?? "", /no-store/);
+    assert.equal(result.headers.has("cdn-cache-control"), false);
+    assert.equal(await (await s.read(unavailable)).text(), "new");
+    assert.equal(s.r2.stats.puts, 2);
+  });
+
+  test(`${kind}: stale responses keep a short shared lifetime without double-counting Age`, async () => {
+    const advance = useClock();
+    const s = store(kind);
+    await s.prime();
+    for (const [elapsed, expected] of [
+      [16_000, 14],
+      [15_000, 15],
+      [27_000, 2],
+    ] as const) {
+      advance(elapsed);
+      const response = await s.read(unavailable);
+      const maxAge = Number(
+        /max-age=(\d+)/.exec(
+          response.headers.get("cdn-cache-control") ?? ""
+        )?.[1]
+      );
+      assert.equal(maxAge - Number(response.headers.get("age")), expected);
+      assert.match(response.headers.get("cache-control") ?? "", /max-age=0\b/);
+    }
+  });
+
+  test(`${kind}: R2 preserves CORS headers for the matching origin only`, async () => {
+    const s = store(kind);
+    for (const origin of ["https://one.example", "https://two.example"]) {
+      const init = { headers: { origin } };
+      const headers = {
+        vary: "Origin",
+        "access-control-allow-origin": origin,
+        "access-control-expose-headers": "ETag",
+        "access-control-allow-credentials": "true",
+      };
+      const first = await s.read(async () => page(origin, { headers }), init);
+      assert.equal(first.headers.get("x-store"), "MISS");
+      const hit = await s.read(unavailable, init);
+      assert.equal(hit.headers.get("x-store"), "R2-HIT");
+      assert.equal(await hit.text(), origin);
+      for (const [name, value] of Object.entries(headers))
+        assert.equal(hit.headers.get(name), value, name);
+    }
+  });
+
+  test(`${kind}: streaming across the old TTL renews an identical response without manifest I/O when disabled`, async () => {
+    const advance = useClock();
+    const r2 = createMockR2Bucket();
+    const wait = createWaitUntilCollector();
+    const request = new Request("https://example.org/catalog");
+    const options = {
+      tagManifest: false as const,
+      skipWriteIfUnchangedWhenFresh: true,
+      cacheKey: "catalog",
+      tagsFor: () => ["catalog"],
+      policyFor: () => ({
+        freshSec: 10,
+        staleSec: 0,
+        staleIfErrorSec: 0,
+        browser: "max-age=0",
+      }),
+    };
+    const get = (force: boolean, render: () => Promise<Response>) =>
+      runWithCacheContext(
+        {
+          isolated: true,
+          execCtx: wait.ctx,
+          r2: r2.bucket,
+          isOnDemandRevalidate: force,
+        },
+        () =>
+          kind === "html"
+            ? serveHtmlWithStore(request, options, render)
+            : serveApiWithStore(
+                request,
+                { ...options, mode: "edge-and-r2" },
+                render
+              )
+      );
+    await get(false, async () => page("same"));
+    await wait.flush();
+    advance(9000);
+    const body = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = body.writable.getWriter();
+    const res = await get(
+      true,
+      async () =>
+        new Response(body.readable, {
+          headers: { "content-type": "text/html" },
+        })
+    );
+    assert.equal(r2.stats.puts, 1);
+    advance(1000);
+    const text = res.text();
+    await writer.write(new TextEncoder().encode("same"));
+    await writer.close();
+    assert.equal(await text, "same");
+    await wait.flush();
+    assert.equal(r2.stats.puts, 2);
+    assert.equal(await (await get(false, unavailable)).text(), "same");
+    assert.equal(r2.stats.gets, 3);
+  });
+
+  for (const field of [
+    "cdn-cache-control",
+    "cloudflare-cdn-cache-control",
+    "cache-control",
+  ]) {
+    test(`${kind}: ${field} limits shared reuse, counting upstream Age once`, async () => {
+      const advance = useClock();
+      const s = store(kind);
+      const render = async () =>
+        page("short", {
+          headers: {
+            age: "2",
+            [field]:
+              field === "cache-control"
+                ? 'public, max-age=10, S-MaxAge = "5"'
+                : "public, max-age=5, must-revalidate",
+          },
+        });
+      await s.read(render);
+      advance(2000);
+      const hit = await s.read(unavailable);
+      assert.equal(hit.headers.get("x-store"), "R2-HIT");
+      assert.equal(hit.headers.get("age"), "4");
+      assert.match(hit.headers.get("cdn-cache-control") ?? "", /max-age=5\b/);
+      advance(1000);
+      assert.equal((await s.read(unavailable)).status, 503);
+      assert.deepEqual(s.queued, []);
+    });
+  }
+
+  test(`${kind}: a loader cannot extend a shorter CDN limit, even with SWR configured`, async () => {
+    const advance = useClock();
+    const s = store(kind);
+    const res = await s.read(async () => {
+      cacheLife({ revalidate: 8, expire: 12 });
+      return page("short", {
+        headers: {
+          "cloudflare-cdn-cache-control":
+            "public, max-age=2, stale-while-revalidate=1, stale-if-error=0",
+        },
+      });
+    });
+    assert.match(
+      res.headers.get("cdn-cache-control") ?? "",
+      /max-age=2, stale-while-revalidate=1\b/
+    );
+    advance(2000);
+    assert.equal(
+      (await s.read(unavailable)).headers.get("x-store"),
+      "R2-STALE"
+    );
+    advance(1000);
+    assert.equal((await s.read(unavailable)).status, 503);
+  });
+
+  test(`${kind}: an already exhausted upstream response cannot populate R2`, async () => {
+    const s = store(kind);
+    const result = await s.read(async () =>
+      page("old", {
+        headers: { age: "5", "cdn-cache-control": "public, max-age=5" },
+      })
+    );
+    assert.equal(result.headers.get("x-store"), "BYPASS");
+    assert.equal(s.r2.stats.puts, 0);
+  });
+
+  for (const deadline of ["freshness", "grace"] as const) {
+    test(`${kind}: ${deadline} can end during a cold tag read`, async () => {
+      const advance = useClock();
+      const s = store(kind);
+      await s.prime();
+      if (deadline === "grace") await s.invalidate(200);
+      else advance(9800);
+      resetTagManifest();
+      const get = s.manifest.bucket.get.bind(s.manifest.bucket);
+      s.manifest.bucket.get = async (key) => {
+        advance(200);
+        return get(key);
+      };
+      const res = await s.read(unavailable);
+      if (deadline === "grace") {
+        assert.equal(res.status, 503);
+        assert.deepEqual(s.queued, []);
+      } else {
+        assert.equal(res.headers.get("x-store"), "R2-STALE");
+        assert.equal(res.headers.get("age"), "10");
+        assert.deepEqual(s.queued, ["refresh"]);
+      }
+    });
+  }
+
   test(`${kind} R2 read failure still renders a successful origin response`, async () => {
     const s = store(kind, "bucket");
     const res = await s.read(async () => page("origin"));
@@ -224,7 +1080,9 @@ for (const kind of ["html", "api"] as const) {
     await revalidateTag("price", { mode: "purge", store: s.manifest.bucket });
     advance(10);
     release.resolve();
-    await first;
+    const late = await first;
+    assert.match(late.headers.get("cache-control") ?? "", /no-store/);
+    assert.equal(late.headers.has("cdn-cache-control"), false);
     resetTagManifest();
     const next = await s.read(async () => page("post-mutation"));
     assert.equal(await next.text(), "post-mutation");
@@ -391,6 +1249,66 @@ test("a warm loader hit cannot restart the child's freshness clock in a parent",
   assert.equal((await s.read(unavailable)).headers.get("x-store"), "R2-STALE");
 });
 
+for (const kind of ["loader", "cached"] as const) {
+  test(`${kind}: a fresh one-second result survives a clock tick, but a hit cannot renew it`, async () => {
+    const advance = useClock();
+    let calls = 0;
+    const load = async () => {
+      advance(1);
+      return String(++calls);
+    };
+    const price =
+      kind === "loader"
+        ? cachedLoader({ name: "price", life: "seconds" }, load)
+        : cached(["price"], load, { revalidate: 1, swr: 59 });
+    const render = () => store("html").read(async () => page(await price()));
+    const fresh = await render();
+    assert.equal(await fresh.text(), "1");
+    assert.match(
+      fresh.headers.get("cdn-cache-control") ?? "",
+      /max-age=1, stale-while-revalidate=20\b/
+    );
+    advance(998);
+    const nearlyExpired = await render();
+    assert.equal(await nearlyExpired.text(), "1");
+    assert.match(nearlyExpired.headers.get("cache-control") ?? "", /no-store/);
+    assert.equal(nearlyExpired.headers.has("cdn-cache-control"), false);
+    assert.equal(calls, 1);
+  });
+
+  test(`${kind}: a load that consumes its entire window cannot seed a parent or shared tiers`, async () => {
+    const advance = useClock();
+    const wait = createWaitUntilCollector();
+    const r2 = createMockR2Bucket();
+    const shared = createMockCacheApi();
+    const load = async () => {
+      advance(1000);
+      return "slow";
+    };
+    const price =
+      kind === "loader"
+        ? cachedLoader(
+            { name: "price", life: { revalidate: 1, expire: 1 } },
+            load
+          )
+        : cached(["price"], load, { revalidate: 1 });
+    await runWithCacheContext(
+      {
+        isolated: true,
+        execCtx: wait.ctx,
+        r2: r2.bucket,
+        sharedCache: shared.cache,
+      },
+      async () => {
+        assert.equal(await price(), "slow");
+        assert.equal(isNoStore(), true);
+      }
+    );
+    await wait.flush();
+    assert.deepEqual([r2.stats.puts, shared.stats.puts], [0, 0]);
+  });
+}
+
 for (const reason of [
   "Authorization",
   "Cookie",
@@ -460,8 +1378,10 @@ for (const unit of ["expireSec", "graceMs"] as const) {
     advance(1000);
     const res = await s.read(unavailable);
     assert.equal(res.headers.get("x-store"), "R2-STALE");
-    const cdn = res.headers.get("cdn-cache-control") ?? "";
-    assert.match(cdn, /no-store|max-age=[01]\b/);
+    assert.equal(res.headers.get("age"), "2");
+    assert.equal(res.headers.get("cdn-cache-control"), "public, max-age=3");
+    advance(1000);
+    assert.equal((await s.read(unavailable)).status, 503);
   });
 }
 

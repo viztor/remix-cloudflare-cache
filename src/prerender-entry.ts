@@ -19,6 +19,7 @@ export {
   isInternalPrerenderPath,
   prerenderStaticRoutes,
 } from "./prerender.ts";
+export type { DirectAssetsOptions } from "./direct-assets.ts";
 export type {
   PrerenderBudgetOptions,
   PrerenderFailure,

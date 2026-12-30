@@ -25,7 +25,7 @@
  * 5. **Optional Post-Bundle Prerender (`remix-cache:prerender`)**: runs Tier 1
  *    static HTML prerendering with automatic `@pitlane/assets` manifest discovery.
  * 6. **Optional Post-Build Static Assets Budget Gate (`remix-cache:assets-budget`)**:
- *    verifies Cloudflare's 20,000-file and 25 MiB single-file caps after `buildApp`.
+ *    checks a configurable file count (20,000 Free / 100,000 Paid) and 25 MiB per file after `buildApp`.
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -248,7 +248,7 @@ export type RemixCacheViteOptions = {
     run: (ctx: RemixCachePrerenderContext) => Promise<void> | void;
   };
   /**
-   * Optional post-`buildApp` Cloudflare Static Assets budget audit (`20,000` files / `25 MiB` max).
+   * Optional post-`buildApp` Static Assets audit (19,500 files by default, 25 MiB per file).
    * Runs automatically against `clientOutDir` after prerendering finishes.
    */
   assetsBudget?:

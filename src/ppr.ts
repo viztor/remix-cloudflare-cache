@@ -21,6 +21,8 @@
  *    while the underlying shell stays globally cached.
  */
 
+import { stripCdnCacheHeaders } from "./http-utils.ts";
+
 const FRAME_TEMPLATE_END_MARKER = "rmx:template-end";
 const FRAME_START_REGEX = /<!--\s*rmx:f:([^\s>]+)\s*-->/g;
 
@@ -244,8 +246,6 @@ export async function servePprHtml(
     }
   }
 
-  responseHeaders.set("content-type", "text/html; charset=utf-8");
-  responseHeaders.set("cache-control", "private, no-store");
   if (!responseHeaders.has("x-content-type-options")) {
     responseHeaders.set("x-content-type-options", "nosniff");
   }
@@ -259,6 +259,21 @@ export async function servePprHtml(
       `shell=${shellStatusHeader};holes=${holes.length}`
     );
   }
+
+  // The stream is a different representation. Neither a shell validator nor
+  // an explicit CDN override supplied by the caller may survive the splice.
+  stripCdnCacheHeaders(responseHeaders);
+  for (const name of [
+    "age",
+    "content-length",
+    "etag",
+    "last-modified",
+    "content-encoding",
+  ]) {
+    responseHeaders.delete(name);
+  }
+  responseHeaders.set("content-type", "text/html; charset=utf-8");
+  responseHeaders.set("cache-control", "private, no-store");
 
   if (request.method.toUpperCase() === "HEAD") {
     return new Response(null, { status: 200, headers: responseHeaders });

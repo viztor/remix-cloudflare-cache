@@ -2,9 +2,9 @@
  * `remix-cloudflare-cache` — Runtime-agnostic caching core for Remix 3.
  *
  * Framework & runtime primitives (zero vendor lock-in):
- * - **Layer 1 (`requestCache`)**: React 19-style per-request `WeakMap`+`Map` memo trie + `cacheSignal()`
- * - **Layer 2 (`cachedLoader`, `readDataCache`, `cacheTag`, `cacheLife`)**: Next.js 16-style
- *   tiered data cache with minimum-wins `cacheLife` propagation & detached SWR observation scopes
+ * - **Request memoization (`requestCache`)**: per-request argument trie + `cacheSignal()`
+ * - **Values (`cachedLoader`, `cachedComponent`, `readDataCache`)**: tiered data
+ *   and rendered HTML with lifetime propagation and detached SWR refreshes
  * - **Server Actions & O(1) Invalidation**: `createServerAction`, `updateTag`, `revalidateTag`,
  *   `revalidatePath` (via implicit `_rt:` path/layout tags), `refresh`, `drainPendingRevalidations`
  * - **Dynamic Keying & Declarative Rules**: `defineCacheRules`, `canonicalizePathname`,
@@ -113,6 +113,7 @@ export type {
 export {
   buildR2DataKey,
   cached,
+  cachedComponent,
   cachedLoader,
   getDataCacheL1Stats,
   invalidateDataKeys,
@@ -120,6 +121,7 @@ export {
   resetDataCache,
 } from "./data-cache.ts";
 export type {
+  CachedComponentOptions,
   CachedLoaderOptions,
   DataCacheL1Stats,
   DataCachePolicy,
@@ -422,6 +424,7 @@ export type {
   EdgeInvalidatorMap,
   EdgePolicy,
   ExecutionContextLike,
+  PrerenderStrategy,
   R2BucketLike,
   R2ObjectLike,
   R2RevalidationEvent,

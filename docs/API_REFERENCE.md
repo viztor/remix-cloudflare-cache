@@ -20,19 +20,20 @@ status: note
 - [Dynamic Page Keying & Per-User Rules](./DYNAMIC_KEYING_AND_USER_RULES.md)
 - [Platform Interaction & Multi-Service Mesh](./PLATFORM_INTERACTION.md)
 - [Build, Prerender & Deploy Guide](./BUILD_AND_DEPLOY.md)
+- [Static Delivery and Cloudflare Cost](./STATIC_DELIVERY_AND_COST.md)
 
 ## Subpath Exports Overview
 
 | Import Specifier | Entrypoint | Purpose |
 | --- | --- | --- |
-| `remix-cloudflare-cache` | [`src/index.ts`](../src/index.ts) | Request context, data loaders, Remix middleware, cache policy and invalidation. |
+| `remix-cloudflare-cache` | [`src/index.ts`](../src/index.ts) | Request context, data loaders, rendered components, Remix middleware, cache policy and invalidation. |
 | `remix-cloudflare-cache/alchemy` | [`src/alchemy.ts`](../src/alchemy.ts) | Alchemy deployment and build adapters. |
 | `remix-cloudflare-cache/build` | [`src/build.ts`](../src/build.ts) | Build-time asset, entrypoint and bundle checks. |
 | `remix-cloudflare-cache/cf` | [`src/cf.ts`](../src/cf.ts) | Cloudflare CLI integration. |
 | `remix-cloudflare-cache/client` | [`src/client.ts`](../src/client.ts) | Browser helpers for static frame navigation. |
 | `remix-cloudflare-cache/cloudflare` | [`src/cloudflare.ts`](../src/cloudflare.ts) | Worker entrypoints, gateway, scoped responses and storage adapters. |
 | `remix-cloudflare-cache/cloudflare/config` | [`src/cloudflare-config.ts`](../src/cloudflare-config.ts) | Cloudflare configuration builders. |
-| `remix-cloudflare-cache/data` | [`src/data-cache.ts`](../src/data-cache.ts) | Typed data loaders and payload-aware caching. |
+| `remix-cloudflare-cache/data` | [`src/data-cache.ts`](../src/data-cache.ts) | Typed data loaders, rendered components and payload-aware caching. |
 | `remix-cloudflare-cache/fetch` | [`src/fetch-cache.ts`](../src/fetch-cache.ts) | Outbound HTTP caching and reusable API clients. |
 | `remix-cloudflare-cache/i18n` | [`src/i18n.ts`](../src/i18n.ts) | Route localization, translated paths and hreflang. |
 | `remix-cloudflare-cache/navigation` | [`src/navigation.ts`](../src/navigation.ts) | Link and form helpers requiring Remix 3. |
@@ -56,10 +57,13 @@ status: note
 | [10-remix-frames-and-ppr-streaming.ts](../examples/10-remix-frames-and-ppr-streaming.ts) | Example 10 — Remix 3 Dynamic Islands (`<Frame>` via `kind: "frame"`) AND Single-HTTP-Response Edge-Spliced PPR (`servePprHtml`). |
 | [11-no-vite-remix-assets-precompile.ts](../examples/11-no-vite-remix-assets-precompile.ts) | Example 11 — Pure No-Vite Remix 3 Build (`remix-cloudflare-cache/build`). |
 | [12-remix-render-middleware-and-tenant-epoch.ts](../examples/12-remix-render-middleware-and-tenant-epoch.ts) | Example 12: Remix 3 `render()` Middleware + Expiring Cookie-Epoch + SQLite `TenantEpochDO`. |
+| [13-cloudflare-cost.ts](../examples/13-cloudflare-cost.ts) | Example 13 — Estimate Workers Standard costs offline for a normal month, bursts, or a JSON usage file. |
+| [14-d1-usage.ts](../examples/14-d1-usage.ts) | Check a billing period from a file/stdin, or check a short window for spikes. Only --recent invokes cf. Allow one complete bucket for reporting delay. |
+| [15-component-cache.ts](../examples/15-component-cache.ts) | Serve one anonymous catalog heading and a private saved-item count per verified user. Run with `node examples/15-component-cache.ts` in the source checkout. |
 
 ## `remix-cloudflare-cache`
 
-Request context, data loaders, Remix middleware, cache policy and invalidation.
+Request context, data loaders, rendered components, Remix middleware, cache policy and invalidation.
 
 ### [`src/context.ts`](../src/context.ts)
 
@@ -81,7 +85,7 @@ Per-request AsyncLocalStorage context unifying all cache layers, React 19 `cache
 | `getDefaultCacheConfig` | `function` | — |
 | `getEffectiveCacheLife` | `function` | Returns the minimum-wins `cacheLife` bounds collected during the active request, if any. |
 | `getRequestCacheContext` | `function` | Returns the active request cache context, or `null` outside a request scope. |
-| `getVerifiedScope` | `function` | Return the gateway-verified caller scope (`{ scope, id, epoch, scopeKey }`) forwarded via `ctx.props` into `EdgeCache` for `scoped-edge` APIs and authenticated cached `<Frame>` islands, or `null` for public/unscoped routes. |
+| `getVerifiedScope` | `function` | Return the gateway-verified caller scope (`{ scope, id, epoch, scopeKey }`) bound for user/tenant routes in the gateway or forwarded via `ctx.props` into `EdgeCache`, or `null` for public/unscoped routes. |
 | `isNoStore` | `function` | Returns `true` if `noStore()` or `{ revalidate: 0 }` / `"skip"` bailed out the active render. |
 | `isOriginBypassRequest` | `function` | Check whether a `Request` instance was marked as an internal `EdgeCache` miss callback. |
 | `markCacheStreamError` | `function` | Call inside Remix 3's `render({ onError })` callback so mid-stream component or `<Frame>` errors immediately bail out the active (and enclosing) streaming cache scope and never commit broken HTML into L2 `caches.default`. |
@@ -155,19 +159,20 @@ Next.js 16-aligned Server Action & Path Revalidation Primitives.
 
 ### [`src/data-cache.ts`](../src/data-cache.ts)
 
-Layer 2 — Next.js `"use cache"`-style Cross-Request Data Loader Cache.
+Value cache for data loaders and finished component HTML.
 
 | Export | Kind | Description |
 | --- | --- | --- |
 | `buildR2DataKey` | `function` | — |
 | `cached` | `function` | Wrap any async API client, ERP fetch, or database query with L1/L2/L3 caching, request-scoped singleflight deduplication, and **payload-aware dynamic policy evaluation + bottom-up render bubbling**. |
+| `cachedComponent` | `function` | Memoize server-rendered HTML by name, build and props. The scope is explicit: public (anonymous), private (one request), or a verified user/tenant. Only public fragments can opt into R2. Pass every public variant as an argument. |
 | `cachedLoader` | `function` | Fluent Next.js `"use cache"`-style loader factory with zero compiler magic. |
 | `getDataCacheL1Stats` | `function` | Inspect live entry count, estimated V8 heap bytes, and active caps for the isolate Layer 2 data L1 pool. |
 | `invalidateDataKeys` | `function` | Surgically delete specific data keys across L1 Map, L2 caches.default, and L3 R2. |
 | `readDataCache` | `function` | Low-level 3-tier data cache read-through primitive with SWR, tag invalidation, and stale-if-error fallback. |
 | `resetDataCache` | `function` | Test seam: clears isolate L1 data cache, byte counter, in-flight loads, and SWR locks. |
 
-**Types:** `CachedLoaderOptions`, `DataCacheL1Stats`, `DataCachePolicy`, `PolicyResolver`, `ReadDataCacheOptions`
+**Types:** `CachedComponentOptions`, `CachedLoaderOptions`, `DataCacheL1Stats`, `DataCachePolicy`, `PolicyResolver`, `ReadDataCacheOptions`
 
 ### [`src/cache-context.ts`](../src/cache-context.ts)
 
@@ -425,7 +430,7 @@ Declarative Cache Rules Engine (`rules.ts`).
 | --- | --- | --- |
 | `appendRuleTags` | `function` | Merge additional tags onto an evaluated rule cleanly (helper for custom controllers). |
 | `defineCacheRules` | `function` | Compile an ordered, user-defined cache rule table for Remix 3. |
-| `invalidateScope` | `function` | Convenience O(1) invalidator for a single user, tenant, or segment's cached API slices (`targets: []` by default so it spends ZERO Workers Cache edge purge budget while immediately invalidating L1 + R2 + PoP scoped caches). |
+| `invalidateScope` | `function` | Convenience O(1) invalidator for a single user, tenant, or segment's cached API slices (`targets: []` by default so it spends ZERO Workers Cache edge purge budget). Other isolates need durable marker checks or a new epoch. |
 
 **Types:** `CacheRuleDefinition`, `CacheRuleEngine`, `CacheRuleEngineOptions`, `CacheRuleKind`, `CacheRuleScope`, `CacheRuleStorage`, `EvaluatedCacheRule`, `ResolvedScopeIdentity`, `RuleMatchContext`
 
@@ -479,7 +484,7 @@ Structural runtime and Cloudflare caching types for `remix-cloudflare-cache`.
 | `resolveCacheConfig` | `function` | — |
 | `resolveCacheLife` | `function` | — |
 
-**Types:** `ApiCacheMode`, `AssetFetcherLike`, `CacheLife`, `CacheLifeProfileName`, `CachePurgeOptionsLike`, `CacheRuntimeConfig`, `CacheScope`, `EdgeInvalidatorMap`, `EdgePolicy`, `ExecutionContextLike`, `R2BucketLike`, `R2ObjectLike`, `R2RevalidationEvent`, `ResolvedCacheConfig`, `ResolvedCacheLife`, `ResponseStoreStatus`, `SharedCacheLike`, `SwrRevalidateDispatch`, `TagManifestEntry`, `VerifiedScopeIdentity`, `WorkersCacheEntrypointLike`
+**Types:** `ApiCacheMode`, `AssetFetcherLike`, `CacheLife`, `CacheLifeProfileName`, `CachePurgeOptionsLike`, `CacheRuntimeConfig`, `CacheScope`, `EdgeInvalidatorMap`, `EdgePolicy`, `ExecutionContextLike`, `PrerenderStrategy`, `R2BucketLike`, `R2ObjectLike`, `R2RevalidationEvent`, `ResolvedCacheConfig`, `ResolvedCacheLife`, `ResponseStoreStatus`, `SharedCacheLike`, `SwrRevalidateDispatch`, `TagManifestEntry`, `VerifiedScopeIdentity`, `WorkersCacheEntrypointLike`
 
 ## `remix-cloudflare-cache/alchemy`
 
@@ -511,6 +516,15 @@ Alchemy deployment and build adapters.
 
 Build-time asset, entrypoint and bundle checks.
 
+### [`src/cloudflare-cost.ts`](../src/cloudflare-cost.ts)
+
+Monthly account totals, not per-route quotas. Counts are individual units, not millions.
+
+| Export | Kind | Description |
+| --- | --- | --- |
+| `estimateCloudflareCost` | `function` | Offline Workers Standard estimate (USD, December 2026). See the static delivery and cost guide for assumptions. |
+| `type CloudflareUsage` | `export` | — |
+
 ### [`src/cloudflare-config.ts`](../src/cloudflare-config.ts)
 
 Safe Cloudflare deployment configuration builders (`remix-cloudflare-cache/cloudflare/config`).
@@ -537,17 +551,21 @@ Shared build-time & runtime path helpers for Tier 1 Static Assets pre-rendered H
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `auditStaticAssetsBudget` | `function` | Audit a built Cloudflare Static Assets directory against Cloudflare's deployment limits (`20,000` files / `25 MiB` per single file). |
+| `auditStaticAssetsBudget` | `function` | Audit a built Static Assets directory (20,000 files on Free, 100,000 on Paid; 25 MiB each). |
 | `buildStaticFrameAssetPath` | `export` | — |
 | `CLOUDFLARE_MAX_STATIC_ASSET_BYTES` | `const` | Cloudflare Workers Static Assets hard maximum single-file size (25 MiB). |
-| `CLOUDFLARE_MAX_STATIC_ASSETS` | `const` | Cloudflare Workers Static Assets hard maximum file count per deployment. |
+| `CLOUDFLARE_MAX_STATIC_ASSETS` | `const` | Cloudflare Workers Static Assets Free plan file count limit per deployment. |
 | `DEFAULT_PRERENDER_CONCURRENCY` | `const` | Default bounded worker-pool concurrency for `prerenderStaticRoutes`. |
-| `DEFAULT_PRERENDER_MAX_ASSETS` | `const` | Default hard fail ceiling leaving 500 files of headroom below Cloudflare's 20,000 cap. |
-| `DEFAULT_PRERENDER_WARN_ASSETS` | `const` | Default warning threshold for total static assets (75% of Cloudflare's 20,000 cap). |
+| `DEFAULT_PRERENDER_MAX_ASSETS` | `const` | Default ceiling leaving 500 files of headroom on the Free plan. |
+| `DEFAULT_PRERENDER_WARN_ASSETS` | `const` | Default warning threshold (75% of Cloudflare's 20,000-file Free allowance). |
 | `DEFAULT_STATIC_FRAMES_PREFIX` | `export` | — |
 | `prerenderStaticRoutes` | `function` | Generic build-time prerender driver for any Remix 3 app. Uses dynamic `node:fs/promises` + `node:path` imports so this file stays safe to import in Cloudflare Workers bundles for path helpers alone. |
 
 **Types:** `PrerenderBudgetOptions`, `PrerenderFailure`, `PrerenderHtmlValidationContext`, `PrerenderStaticRoutesOptions`, `PrerenderSummary`, `PrerenderVariant`, `PrerenderVariantHeadersInput`, `StaticAssetsBudgetOptions`, `StaticAssetsBudgetReport`, `StaticFramePrerenderSpec`
+
+### [`src/direct-assets.ts`](../src/direct-assets.ts)
+
+**Types:** `DirectAssetsOptions`
 
 ### [`src/static-assets.ts`](../src/static-assets.ts)
 
@@ -638,15 +656,22 @@ Safe Cloudflare deployment configuration builders (`remix-cloudflare-cache/cloud
 
 Browser helpers for static frame navigation.
 
+### [`src/prerender-paths.ts`](../src/prerender-paths.ts)
+
+Zero-Node runtime & build-time URL/asset path helpers for Tier 1 Static Assets pre-rendered HTML snapshots (`public/__prerender/<variant>/<path>.html`).
+
+| Export                         | Kind    | Description |
+| ------------------------------ | ------- | ----------- |
+| `DEFAULT_STATIC_FRAMES_PREFIX` | `const` | —           |
+
 ### [`src/client.ts`](../src/client.ts)
 
 `remix-cloudflare-cache/client` — Browser-safe (zero `node:*` imports) helpers for Pattern B static `<Frame>` switching on Cloudflare's asset-first CDN.
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `DEFAULT_STATIC_FRAMES_PREFIX` | `const` | `remix-cloudflare-cache/client` — Browser-safe (zero `node:*` imports) helpers for Pattern B static `<Frame>` switching on Cloudflare's asset-first CDN. |
-| `buildStaticFrameUrl` | `function` | Rewrite a public route URL into its prerendered Cloudflare Static Assets fragment path: `("/docs/caching", "docs-pane")` → `"/_frames/docs-pane/docs/caching/"` `("/", "docs-pane")` → `"/_frames/docs-pane/"` |
-| `createStaticFrameResolver` | `function` | Create a drop-in Remix 3 `run({ resolveFrame })` function that rewrites GET navigations targeting declared `staticFrames` to `/_frames/<target>/<path>/` on Cloudflare's CDN while keeping 100% vanilla `<a>` markup and clean URLs. |
+| `buildStaticFrameUrl` | `function` | Rewrite a public route URL into its prerendered Cloudflare Static Assets fragment path. Pass `htmlHandling: "none"` to request the exact `index.html` file instead of the default directory URL: `("/docs/caching", "docs-pane")` → `"/_frames/docs-pane/docs/caching/"` `("/", "docs-pane")` → `"/_frames/docs-pane/"` |
+| `createStaticFrameResolver` | `function` | Create a drop-in Remix 3 `run({ resolveFrame })` function that rewrites GET navigations targeting declared `staticFrames` to static fragments, using directory URLs by default or explicit `index.html` with `htmlHandling: "none"`. |
 | `createStaticFramePrefetch` | `function` | Companion `run({ prefetch })` hook for Pattern B static frames so `data-rmx-prefetch="intent"` hover preloads warm `/_frames/<target>/...` instead of fetching the full document shell. |
 
 **Types:** `StaticFrameResolveOptions`, `BrowserResolveFrameFn`, `StaticFrameResolverOptions`, `StaticFramePrefetchContext`, `StaticFramePrefetchOptions`
@@ -908,10 +933,14 @@ Layer 3 — Frontend HTML Page Store (Tier 1 Static Assets + Tier 2 R2 ISR).
 | Export | Kind | Description |
 | --- | --- | --- |
 | `buildR2HtmlKey` | `function` | Deterministic version-scoped R2 key for a Tier 2 HTML response. |
-| `resetHtmlStoreState` | `function` | Test seam: clears the per-isolate in-flight HTML SWR deduplication set. |
+| `resetHtmlStoreState` | `function` | Test seam: clear the per-isolate in-flight HTML SWR locks. |
 | `serveHtmlWithStore` | `function` | Serve a public HTML request through Tier 1 Static Assets and Tier 2 R2 ISR with O(1) tag-manifest freshness verification and automatic `Cache-Tag` propagation from Layer 2 data loaders. |
 
 **Types:** `HtmlStoreOptions`
+
+### [`src/static-delivery.ts`](../src/static-delivery.ts)
+
+**Types:** `StaticDeliveryOptions`
 
 ### [`src/api-store.ts`](../src/api-store.ts)
 
@@ -1082,7 +1111,7 @@ Platform Interaction & Cross-Service Caching Primitives (`platform-interop.ts`).
 
 Structural runtime and Cloudflare caching types for `remix-cloudflare-cache`.
 
-**Types:** `ApiCacheMode`, `AssetFetcherLike`, `CachePurgeOptionsLike`, `EdgeInvalidatorMap`, `EdgePolicy`, `ExecutionContextLike`, `R2BucketLike`, `R2ObjectLike`, `ResponseStoreStatus`, `SharedCacheLike`, `WorkersCacheEntrypointLike`
+**Types:** `ApiCacheMode`, `AssetFetcherLike`, `CachePurgeOptionsLike`, `EdgeInvalidatorMap`, `EdgePolicy`, `ExecutionContextLike`, `PrerenderStrategy`, `R2BucketLike`, `R2ObjectLike`, `ResponseStoreStatus`, `SharedCacheLike`, `WorkersCacheEntrypointLike`
 
 ## `remix-cloudflare-cache/cloudflare/config`
 
@@ -1110,11 +1139,11 @@ Safe Cloudflare deployment configuration builders (`remix-cloudflare-cache/cloud
 
 ## `remix-cloudflare-cache/data`
 
-Typed data loaders and payload-aware caching.
+Typed data loaders, rendered components and payload-aware caching.
 
 ### [`src/data-cache.ts`](../src/data-cache.ts)
 
-Layer 2 — Next.js `"use cache"`-style Cross-Request Data Loader Cache.
+Value cache for data loaders and finished component HTML.
 
 | Export | Kind | Description |
 | --- | --- | --- |
@@ -1123,10 +1152,11 @@ Layer 2 — Next.js `"use cache"`-style Cross-Request Data Loader Cache.
 | `buildR2DataKey` | `function` | — |
 | `readDataCache` | `function` | Low-level 3-tier data cache read-through primitive with SWR, tag invalidation, and stale-if-error fallback. |
 | `cachedLoader` | `function` | Fluent Next.js `"use cache"`-style loader factory with zero compiler magic. |
+| `cachedComponent` | `function` | Memoize server-rendered HTML by name, build and props. The scope is explicit: public (anonymous), private (one request), or a verified user/tenant. Only public fragments can opt into R2. Pass every public variant as an argument. |
 | `invalidateDataKeys` | `function` | Surgically delete specific data keys across L1 Map, L2 caches.default, and L3 R2. |
 | `cached` | `function` | Wrap any async API client, ERP fetch, or database query with L1/L2/L3 caching, request-scoped singleflight deduplication, and **payload-aware dynamic policy evaluation + bottom-up render bubbling**. |
 
-**Types:** `DataCacheL1Stats`, `ReadDataCacheOptions`, `CachedLoaderOptions`, `DataCachePolicy`, `PolicyResolver`
+**Types:** `DataCacheL1Stats`, `ReadDataCacheOptions`, `CachedLoaderOptions`, `CachedComponentOptions`, `DataCachePolicy`, `PolicyResolver`
 
 ## `remix-cloudflare-cache/fetch`
 
@@ -1188,15 +1218,15 @@ Shared build-time & runtime path helpers for Tier 1 Static Assets pre-rendered H
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `auditStaticAssetsBudget` | `function` | Audit a built Cloudflare Static Assets directory against Cloudflare's deployment limits (`20,000` files / `25 MiB` per single file). |
+| `auditStaticAssetsBudget` | `function` | Audit a built Static Assets directory (20,000 files on Free, 100,000 on Paid; 25 MiB each). |
 | `buildPrerenderAssetPath` | `export` | — |
 | `buildStaticFrameAssetPath` | `export` | — |
 | `CLOUDFLARE_MAX_STATIC_ASSET_BYTES` | `const` | Cloudflare Workers Static Assets hard maximum single-file size (25 MiB). |
-| `CLOUDFLARE_MAX_STATIC_ASSETS` | `const` | Cloudflare Workers Static Assets hard maximum file count per deployment. |
+| `CLOUDFLARE_MAX_STATIC_ASSETS` | `const` | Cloudflare Workers Static Assets Free plan file count limit per deployment. |
 | `DEFAULT_PRERENDER_CONCURRENCY` | `const` | Default bounded worker-pool concurrency for `prerenderStaticRoutes`. |
-| `DEFAULT_PRERENDER_MAX_ASSETS` | `const` | Default hard fail ceiling leaving 500 files of headroom below Cloudflare's 20,000 cap. |
+| `DEFAULT_PRERENDER_MAX_ASSETS` | `const` | Default ceiling leaving 500 files of headroom on the Free plan. |
 | `DEFAULT_PRERENDER_PREFIX` | `export` | — |
-| `DEFAULT_PRERENDER_WARN_ASSETS` | `const` | Default warning threshold for total static assets (75% of Cloudflare's 20,000 cap). |
+| `DEFAULT_PRERENDER_WARN_ASSETS` | `const` | Default warning threshold (75% of Cloudflare's 20,000-file Free allowance). |
 | `DEFAULT_STATIC_FRAMES_PREFIX` | `export` | — |
 | `encodePrerenderSegment` | `export` | — |
 | `encodePrerenderTarget` | `export` | — |
@@ -1204,6 +1234,10 @@ Shared build-time & runtime path helpers for Tier 1 Static Assets pre-rendered H
 | `prerenderStaticRoutes` | `function` | Generic build-time prerender driver for any Remix 3 app. Uses dynamic `node:fs/promises` + `node:path` imports so this file stays safe to import in Cloudflare Workers bundles for path helpers alone. |
 
 **Types:** `PrerenderBudgetOptions`, `PrerenderFailure`, `PrerenderHtmlValidationContext`, `PrerenderStaticRoutesOptions`, `PrerenderSummary`, `PrerenderVariant`, `PrerenderVariantHeadersInput`, `StaticAssetsBudgetOptions`, `StaticAssetsBudgetReport`, `StaticFramePrerenderSpec`
+
+### [`src/direct-assets.ts`](../src/direct-assets.ts)
+
+**Types:** `DirectAssetsOptions`
 
 ### [`src/static-assets.ts`](../src/static-assets.ts)
 
@@ -1262,4 +1296,4 @@ Thin optional Vite plugin & SSR prerender harness (`remix-cloudflare-cache/vite`
 
 ---
 
-_Total public exports across 14 subpaths (56 source modules): 426 runtime values, 440 TypeScript types._
+_Total public exports across 14 subpaths (59 source modules): 430 runtime values, 447 TypeScript types._

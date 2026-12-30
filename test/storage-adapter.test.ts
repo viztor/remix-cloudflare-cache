@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
 
 import { test } from "vite-plus/test";
 
@@ -9,6 +10,8 @@ import {
   remixCache,
   resetDataCache,
   resetTagManifest,
+  revalidateTag,
+  runWithCacheContext,
   toStorageObjectKey,
 } from "../src/index.ts";
 import type { CacheAwareMiddlewareContext } from "../src/index.ts";
@@ -18,6 +21,7 @@ import {
   createWaitUntilCollector,
 } from "../src/testing.ts";
 import { useClock } from "./clock.ts";
+import { createGate } from "./step1-gate.ts";
 
 function createTestContext(request: Request): CacheAwareMiddlewareContext {
   return {
@@ -26,6 +30,228 @@ function createTestContext(request: Request): CacheAwareMiddlewareContext {
     method: request.method,
     headers: new Headers(),
   };
+}
+
+for (const tier of ["L1", "L2", "storage"] as const) {
+  test(`action ${tier} cannot outlive an aged upstream response`, async () => {
+    resetTagManifest();
+    const advance = useClock();
+    const wait = createWaitUntilCollector();
+    const r2 = createMockR2Bucket();
+    const local = createMockCacheApi();
+    const outer = remixCache({
+      ctx: wait.ctx,
+      l1: tier === "L1",
+      sharedCache: tier === "L2" ? local.cache : false,
+      storage: tier === "storage" ? createR2CacheStorage(r2.bucket) : false,
+    });
+    const route = cache({
+      ttl: 60,
+      swr: 60,
+      stale: 60,
+      storage: tier === "storage" ? { ttl: 600, swr: 600 } : false,
+    });
+    let calls = 0;
+    const read = async () => {
+      const ctx = createTestContext(new Request("https://example.test/aged"));
+      const res = await outer(ctx, () =>
+        route(
+          ctx,
+          async () =>
+            new Response(String(++calls), {
+              headers: {
+                age: "2",
+                "cdn-cache-control": "public, max-age=5, must-revalidate",
+              },
+            })
+        )
+      );
+      const body = await res.text();
+      await wait.flush();
+      const cdn = res.headers.get("cdn-cache-control") ?? "";
+      const maxAge = Number(/max-age=(\d+)/.exec(cdn)?.[1]);
+      assert.doesNotMatch(cdn, /stale-while-revalidate/);
+      return [body, maxAge - Number(res.headers.get("age"))];
+    };
+    assert.deepEqual(await read(), ["1", 3]);
+    advance(2000);
+    assert.deepEqual(await read(), ["1", 1]);
+    advance(1000);
+    assert.deepEqual(await read(), ["2", 3]);
+    assert.equal(calls, 2);
+  });
+}
+
+for (const fence of [true, false]) {
+  test(`on-demand rendering supersedes an older action flight, including its late writes (fence=${fence})`, async () => {
+    useClock();
+    const started = createGate();
+    const release = createGate();
+    const local = createMockCacheApi();
+    const wait = createWaitUntilCollector();
+    const outer = remixCache({
+      fence,
+      sharedCache: local.cache,
+      l1: true,
+      coalesce: true,
+      ctx: wait.ctx,
+    });
+    const route = cache({ ttl: 60, swr: 0 });
+    let renders = 0;
+    const get = async (force = false) => {
+      const ctx = createTestContext(new Request("https://example.test/live"));
+      const res = await runWithCacheContext(
+        { isolated: true, execCtx: wait.ctx, isOnDemandRevalidate: force },
+        () =>
+          outer(ctx, () =>
+            route(ctx, async () => {
+              const id = ++renders;
+              if (id === 1) {
+                started.resolve();
+                await release.promise;
+              }
+              return new Response(String(id));
+            })
+          )
+      );
+      const body = await res.text();
+      if (body === "1")
+        assert.match(res.headers.get("cache-control") ?? "", /no-store/);
+      return body;
+    };
+    const old = get();
+    await started.promise;
+    const refresh = get(true);
+    const result = await Promise.race([refresh, setImmediate("blocked")]);
+    release.resolve();
+    assert.equal(await old, "1");
+    await wait.flush();
+    assert.equal(result, "2");
+    assert.equal(await get(), "2");
+    assert.equal(local.stats.puts, 1);
+    assert.equal(renders, 2);
+  });
+}
+
+for (const failure of ["expires", "breaks", "is purged"] as const) {
+  test(`an action regenerates when its Cache API body ${failure} during an L1 fill`, async () => {
+    resetTagManifest();
+    const advance = useClock();
+    const local = createMockCacheApi();
+    const wait = createWaitUntilCollector();
+    const outer = remixCache({
+      sharedCache: local.cache,
+      l1: true,
+      ctx: wait.ctx,
+    });
+    const route = cache({ ttl: 1, swr: 0 });
+    const filledAt = Date.now();
+    let calls = 0;
+    local.cache.match = async () => {
+      if (calls) return undefined;
+      return new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            async pull(controller) {
+              if (failure === "breaks") {
+                controller.error(new Error("Cache API interrupted"));
+                return;
+              }
+              if (failure === "is purged")
+                await revalidateTag("catalog", { mode: "purge" });
+              else advance(100);
+              controller.enqueue(new TextEncoder().encode("old"));
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 }
+        ),
+        {
+          headers: {
+            "x-rc-filled-at": String(filledAt),
+            "x-rc-stored-at": String(filledAt),
+            "x-rc-ttl": "1",
+            "x-rc-tags": "catalog",
+          },
+        }
+      );
+    };
+    const read = async () => {
+      const ctx = createTestContext(
+        new Request(`https://example.test/buffered/${failure}`)
+      );
+      const res = await outer(ctx, () =>
+        route(ctx, async () => new Response(`new ${++calls}`))
+      );
+      await wait.flush();
+      return res.text();
+    };
+    advance(900);
+    assert.equal(await read(), "new 1");
+    assert.equal(await read(), "new 1");
+    assert.equal(calls, 1);
+  });
+}
+
+for (const failure of ["expires", "breaks", "is purged"] as const) {
+  test(`durable action storage falls back when an object ${failure} during the read`, async () => {
+    resetTagManifest();
+    const advance = useClock();
+    const r2 = createMockR2Bucket();
+    const wait = createWaitUntilCollector();
+    const storage = createR2CacheStorage(r2.bucket);
+    const outer = remixCache({
+      storage,
+      sharedCache: false,
+      l1: false,
+      ctx: wait.ctx,
+    });
+    const route = cache({
+      ttl: 60,
+      swr: 0,
+      tags: ["catalog"],
+      storage: { ttl: 1, swr: 0 },
+    });
+    let calls = 0;
+    const get = async () => {
+      const ctx = createTestContext(new Request("https://example.test/short"));
+      const response = await outer(ctx, () =>
+        route(ctx, async () => new Response(String(++calls)))
+      );
+      await wait.flush();
+      return response.text();
+    };
+    assert.equal(await get(), "1");
+    advance(950);
+    const read = storage.get.bind(storage);
+    storage.get = async (key) => {
+      const hit = await read(key);
+      if (!hit || !hit.customMetadata?.storedAt) return hit;
+      if (failure === "expires") {
+        advance(50);
+        return hit;
+      }
+      await hit.body.cancel();
+      return {
+        ...hit,
+        body: new ReadableStream<Uint8Array>(
+          {
+            async pull(controller) {
+              if (failure === "breaks") {
+                controller.error(new Error("storage read interrupted"));
+                return;
+              }
+              await revalidateTag("catalog", { mode: "purge", store: storage });
+              controller.enqueue(new TextEncoder().encode("1"));
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 }
+        ),
+      };
+    };
+    assert.equal(await get(), "2");
+  });
 }
 
 test("toStorageObjectKey decouples buildVersion, bounds long CJK keys, and createR2CacheStorage chunks deletes & sweeps prefixes", async () => {

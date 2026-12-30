@@ -30,6 +30,7 @@
 
 import { DEFAULT_EDGE_CACHE_ENTRYPOINT } from "./cloudflare-config.ts";
 import type { EntrypointFetcher } from "./gateway.ts";
+import { forbidsStorage, stripCdnCacheHeaders } from "./http-utils.ts";
 import type {
   CachePurgeOptionsLike,
   EdgeInvalidatorMap,
@@ -165,15 +166,13 @@ export type CreateCloudflareEntrypointsOptions<
   /** Backwards-compatible alias for `dataEntrypoint`. */
   apiEntrypoint?: TDataName | null;
   /**
-   * Neutralize Cloudflare Workers Caching's RFC 9111 heuristic freshness on bare
-   * 200 responses and scrub fragmenting `Vary` headers (while preserving
-   * `Vary: Origin` for non-`*` CORS APIs). Defaults to `true`.
+   * Require explicit public caching and reject unkeyed `Vary` fields before
+   * sharing an edge response. Defaults to `true`.
    */
   failClosedHeaders?: boolean;
   /**
-   * Optional allowlist of additional `Vary` header names preserved on public
-   * `EdgeCache` responses (`Origin` is preserved automatically whenever
-   * `Access-Control-Allow-Origin` is present and not `"*"`).
+   * Extra `Vary` fields already covered by the edge key. This does not add
+   * values to the key. `Origin` is preserved for non-wildcard CORS responses.
    */
   preserveVaryHeaders?: readonly string[];
   /**
@@ -291,7 +290,7 @@ function hasExplicitPublicDirective(headerValue: string | null): boolean {
 }
 
 export type EdgeHeaderGuardOptions = {
-  /** Extra `Vary` header names to preserve on public responses (never `"*"`). */
+  /** Extra `Vary` fields covered by the edge key. Unrecognized fields disable sharing. */
   preserveVaryHeaders?: readonly string[];
   /** Optional max `Content-Length` in bytes eligible for `EdgeCache`. */
   maxCacheableBytes?: number;
@@ -300,9 +299,9 @@ export type EdgeHeaderGuardOptions = {
 function scrubEdgeVaryHeader(
   headers: Headers,
   preserveVaryHeaders?: readonly string[]
-): void {
+): boolean {
   const rawVary = headers.get("vary");
-  if (!rawVary) return;
+  if (!rawVary) return true;
 
   const allowed = new Set<string>();
   const acao = headers.get("access-control-allow-origin")?.trim();
@@ -320,10 +319,15 @@ function scrubEdgeVaryHeader(
 
   const kept: string[] = [];
   const seen = new Set<string>();
+  let shareable = true;
   for (const part of rawVary.split(",")) {
     const trimmed = part.trim();
     const lower = trimmed.toLowerCase();
-    if (!lower || lower === "*" || !allowed.has(lower) || seen.has(lower)) {
+    if (!lower || seen.has(lower)) continue;
+    if (!allowed.has(lower)) {
+      // An unkeyed variant cannot become shareable just because we scrubbed
+      // its name. This applies to in-flight followers as well as edge hits.
+      if (lower !== "host") shareable = false;
       continue;
     }
     seen.add(lower);
@@ -335,6 +339,7 @@ function scrubEdgeVaryHeader(
   } else {
     headers.delete("vary");
   }
+  return shareable;
 }
 
 /**
@@ -345,9 +350,8 @@ function scrubEdgeVaryHeader(
  *    response without an explicit `public` directive (or with `Set-Cookie`,
  *    `5xx`, or `Content-Length > maxCacheableBytes`) is rewritten to
  *    `Cache-Control: private, no-store` with `CDN-Cache-Control` stripped.
- * 2. Scrubs arbitrary consumer `Vary` headers (`Cookie`, `Accept-Language`,
- *    `Accept-Encoding`, `User-Agent`, `*`) that fragment Cloudflare Workers
- *    Caching hit rates while preserving `Vary: Origin` for multi-origin CORS.
+ * 2. Refuses to share unkeyed variants while preserving explicitly configured
+ *    fields and `Vary: Origin` for multi-origin CORS.
  */
 export function enforceFailClosedEdgeHeaders(
   response: Response,
@@ -379,11 +383,18 @@ export function enforceFailClosedEdgeHeaders(
       hasExplicitPublicDirective(cc));
 
   if (explicitlyPublic) {
-    if (!response.headers.has("vary")) {
+    if (!response.headers.has("vary") && !forbidsStorage(response.headers)) {
       return response;
     }
     const headers = new Headers(response.headers);
-    scrubEdgeVaryHeader(headers, options?.preserveVaryHeaders);
+    const shareable = scrubEdgeVaryHeader(
+      headers,
+      options?.preserveVaryHeaders
+    );
+    if (!shareable || forbidsStorage(headers)) {
+      headers.set("cache-control", "private, no-store");
+      stripCdnCacheHeaders(headers);
+    }
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
@@ -400,8 +411,7 @@ export function enforceFailClosedEdgeHeaders(
   ) {
     headers.set("cache-control", "private, no-store");
   }
-  headers.delete("cdn-cache-control");
-  headers.delete("cloudflare-cdn-cache-control");
+  stripCdnCacheHeaders(headers);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

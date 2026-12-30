@@ -1,6 +1,6 @@
 {
   "name": "remix-cloudflare-cache",
-  "version": "0.4.0",
+  "version": "0.5.0-rc.0",
   "description": "Cache Remix 3 responses, data loaders and fetch requests on Cloudflare Workers with the Cache API, R2 and tag invalidation.",
   "keywords": [
     "cache",
@@ -73,6 +73,8 @@
     "prepack": "pnpm run build",
     "test": "vp test run",
     "test:package": "vp test run test/package.test.ts",
+    "cost": "node examples/13-cloudflare-cost.ts",
+    "cost:d1": "node examples/14-d1-usage.ts",
     "check": "vp check",
     "typecheck": "vp lint --type-check",
     "docs:build": "node scripts/build-docs.mjs && vp fmt docs/API_REFERENCE.md",
@@ -83,6 +85,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "miniflare": "5.20261217.1",
     "remix": "3.4.0",
     "typescript": "^7.1.2",
     "vite-plus": "^1.12.0"

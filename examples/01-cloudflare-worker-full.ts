@@ -34,7 +34,7 @@ import type {
 export type ExampleEnv = {
   ASSETS?: AssetFetcherLike;
   CACHE_BUCKET: R2BucketLike;
-  CF_VERSION_METADATA?: { id: string };
+  CF_VERSION_METADATA?: { id: string; timestamp?: string };
   SESSION_SECRET: string;
 };
 
@@ -111,6 +111,8 @@ export const appCacheRules = defineCacheRules<ExampleEnv, ExampleProps>(
       match: ["/guides", "/guides/*path"],
       kind: "html",
       storage: "prerender-and-r2",
+      // Use "swr" for dated guides that can change between deployments.
+      prerenderStrategy: "immutable",
       scope: "public",
       query: "ignore",
       policy: {
@@ -218,6 +220,7 @@ export function createExampleWorkerApp(deps: {
     return runWithCacheContext(
       {
         execCtx: ctx,
+        runtimeEnv: env,
         r2: env.CACHE_BUCKET,
         edgeInvalidators: deps.edgeInvalidators,
         config: { namespace: "myapp" },
@@ -229,6 +232,7 @@ export function createExampleWorkerApp(deps: {
             cacheKey: evaluated.cacheKey,
             variantPath: `${props.surface}/${props.locale}`,
             isPrerenderEligible: () => evaluated.storage === "prerender-and-r2",
+            prerenderStrategy: evaluated.prerenderStrategy,
             policyFor: () => evaluated.policy,
             tagsFor: () => evaluated.tags,
             assets: env.ASSETS,

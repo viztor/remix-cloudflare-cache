@@ -30,7 +30,10 @@
 import { hasPendingRevalidatedTag } from "./context.ts";
 import { sha256HexSync } from "./crypto.ts";
 import { parseCsvTags, toHeaderTag } from "./http-utils.ts";
-import { evaluateTagState } from "./tag-manifest.ts";
+import {
+  evaluateIsolateTagStateSync,
+  evaluateTagState,
+} from "./tag-manifest.ts";
 import type { R2BucketLike, R2ObjectLike } from "./types.ts";
 
 const encoder = new TextEncoder();
@@ -497,13 +500,14 @@ export async function readStoredResponse(
     /** Current durable policy can shorten but never renew an old entry. */
     ttl?: number;
     swr?: number;
-    now?: number;
+    now?: number | (() => number);
     tagStore?: R2BucketLike | null;
     tagManifest?: boolean;
   } = {}
 ): Promise<StoredResponseResult | null> {
-  const now = options.now ?? Date.now();
   const maxBufferBytes = options.maxBufferBytes ?? 2 * 1024 * 1024;
+  const clock = options.now;
+  const nowMs = typeof clock === "function" ? clock : () => clock ?? Date.now();
 
   let obj: CacheStorageObject | null = null;
   try {
@@ -532,6 +536,7 @@ export async function readStoredResponse(
       staleUntil: Math.min(meta.staleUntil, freshUntil + swr * 1000),
     };
   }
+  const now = nowMs();
   if (!meta || now >= meta.staleUntil) {
     void obj.body.cancel().catch(() => {});
     // An unconditional delete can race with a fresh write from another PoP.
@@ -548,13 +553,14 @@ export async function readStoredResponse(
     const tagState = await evaluateTagState(meta.tags, meta.storedAt, {
       enabled: options.tagManifest,
       r2: options.tagStore ?? storage,
-      nowMs: now,
+      nowMs: typeof clock === "number" ? clock : undefined,
     });
-    if (tagState === "expired") {
+    const checkedAt = nowMs();
+    if (tagState === "expired" || checkedAt >= meta.staleUntil) {
       void obj.body.cancel().catch(() => {});
       return null;
     }
-    if (tagState === "stale") {
+    if (tagState === "stale" || checkedAt >= meta.freshUntil) {
       state = "stale";
     }
   }
@@ -572,11 +578,36 @@ export async function readStoredResponse(
     };
   }
 
+  // Check for local invalidation during buffered I/O without a second R2 read.
+  const stillUsable = () => {
+    const readAt = nowMs();
+    if (readAt >= meta.staleUntil || hasPendingRevalidatedTag(meta.tags))
+      return false;
+    const local =
+      options.tagManifest === false
+        ? "fresh"
+        : evaluateIsolateTagStateSync(
+            meta.tags,
+            meta.storedAt,
+            readAt,
+            options.tagStore ?? storage
+          );
+    if (local === "expired") return false;
+    if (local === "stale" || readAt >= meta.freshUntil) state = "stale";
+    return true;
+  };
   const reader = obj.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   while (true) {
-    const { done, value } = await reader.read();
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch {
+      // No bytes have reached the caller yet. Regenerate on a partial read.
+      return null;
+    }
+    const { done, value } = chunk;
     if (done) break;
     total += value.byteLength;
     chunks.push(value);
@@ -599,10 +630,15 @@ export async function readStoredResponse(
           return reader.cancel(reason);
         },
       });
+      if (!stillUsable()) {
+        void replay.cancel().catch(() => {});
+        return null;
+      }
       return { kind: "stream", body: replay, size: total, meta, state };
     }
   }
 
+  if (!stillUsable()) return null;
   const body = new Uint8Array(new ArrayBuffer(total));
   let offset = 0;
   for (const chunk of chunks) {

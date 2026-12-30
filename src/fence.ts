@@ -10,6 +10,29 @@
 
 import { canonicalizePathname } from "./url-match.ts";
 
+// Forced renders supersede older fills without sharing promises or live I/O
+// across Worker requests. Retain only forced keys; if a marker is evicted,
+// conservatively skip writes that started before it. No wall clock required.
+const refreshes = new Map<string, number>();
+let refreshSequence = 0;
+let evictedThrough = 0;
+
+export function captureRefresh(key: string, force?: boolean): () => boolean {
+  if (force) {
+    refreshes.delete(key);
+    refreshes.set(key, ++refreshSequence);
+    if (refreshes.size > 2048) {
+      const [oldest, sequence] = refreshes.entries().next().value!;
+      refreshes.delete(oldest);
+      evictedThrough = sequence;
+    }
+  }
+  const started = refreshSequence;
+  return () =>
+    started === refreshSequence ||
+    (started >= evictedThrough && (refreshes.get(key) ?? 0) <= started);
+}
+
 export type FenceRenderToken = {
   readonly at: number;
   readonly seq: number;

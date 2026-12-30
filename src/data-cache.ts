@@ -1,5 +1,5 @@
 /**
- * Layer 2 — Next.js `"use cache"`-style Cross-Request Data Loader Cache.
+ * Value cache for data loaders and finished component HTML.
  *
  * Caches typed, structured JS values (Maps, Sets, Dates, objects, arrays)
  * shared across BOTH HTML pages and API endpoints with:
@@ -8,7 +8,8 @@
  *   L1 isolate `Map` → L2 `caches.default` → L3 R2 `data/<version>/<key>.json`
  * - `scope: "private"` strictly scoped to the current HTTP request (zero cross-request sharing)
  * - Automatic tag propagation (`cacheTag(...)`) up to the enclosing HTML / API response
- * - O(1) tag invalidation via `tag-manifest.ts` + 24h stale-if-error fallback on DB outages
+ * - Verified user/tenant entries default to L1 and never persist their payload in R2.
+ * - Components and verified loaders disable the ordinary 24h stale-if-error fallback.
  * - Request-token-scoped in-flight coalescing (respecting Cloudflare Workers IoContext isolation)
  */
 
@@ -16,7 +17,7 @@ import {
   adapterId,
   localCacheKey,
   resolveConfiguredVersion,
-  verifiedPartition,
+  reusablePartition,
 } from "./cache-version.ts";
 import {
   type ActiveRequestCacheContext,
@@ -37,15 +38,12 @@ import {
 import { sha256HexSync } from "./crypto.ts";
 import { requestCache } from "./request-cache.ts";
 import { RequestFlights } from "./request-flights.ts";
-import {
-  deserializeDataEnvelope,
-  encodeDataEnvelope,
-  serializeDataEnvelope,
-} from "./serialize.ts";
+import { deserializeDataEnvelope, encodeDataEnvelope } from "./serialize.ts";
 import {
   evaluateIsolateTagStateSync,
   evaluateTagState,
   getFreshCacheTimestamp,
+  refreshDeadline,
 } from "./tag-manifest.ts";
 import { estimateValueHeapBytes, resolveCacheLife } from "./types.ts";
 import type {
@@ -57,6 +55,13 @@ import type {
   ResolvedCacheLife,
   SharedCacheLike,
 } from "./types.ts";
+import {
+  bindValueFill,
+  buildCachedArgsKey,
+  compileValuePolicy,
+  type ValueBoundary,
+  type ValuePlan,
+} from "./value-policy.ts";
 
 const DEFAULT_STALE_IF_ERROR_MS = 24 * 60 * 60 * 1000;
 
@@ -111,6 +116,7 @@ type DataRead<T> = {
   value: T;
   at: number;
   tags: string[];
+  generated?: boolean;
   skip?: boolean;
   nestedLife?: CacheLife;
 };
@@ -122,17 +128,19 @@ const privateDataCacheRootKey = {};
 // Only observations made by the loader constrain its result. A private sibling
 // may already have marked the page dynamic; that must not disable public data.
 async function runLoader<T>(
-  load: () => Promise<T>
+  load: () => Promise<T>,
+  boundary?: ValueBoundary
 ): Promise<Omit<DataRead<T>, "at">> {
   const parent = getRequestCacheContext();
-  if (!parent) return runWithCacheContext({}, () => runLoader(load));
-  const child: ActiveRequestCacheContext = {
+  if (!parent) return runWithCacheContext({}, () => runLoader(load, boundary));
+  const observations: ActiveRequestCacheContext = {
     ...parent,
     collectedTags: new Set<string>(),
     cacheLifeBounds: null,
     dynamicBailout: false,
     narrowestScope: "public",
   };
+  const child = boundary ? bindValueFill(observations, boundary) : observations;
   const value = await runWithExistingCacheContext(child, load);
   const { cacheLifeBounds: bounds, narrowestScope } = child;
   return {
@@ -146,6 +154,17 @@ async function runLoader<T>(
   };
 }
 
+// Bypassing storage must not change which principal a fixed public callback sees.
+async function runLive<T>(
+  load: () => Promise<T>,
+  boundary?: ValueBoundary
+): Promise<T> {
+  noStore();
+  return boundary === "anonymous"
+    ? (await runLoader(load, boundary)).value
+    : load();
+}
+
 // A data entry has one configured lifetime, not a second independently
 // expiring child. Reuse the child cache directly when its deadline is shorter.
 function tighterLife(
@@ -156,6 +175,13 @@ function tighterLife(
   return (
     !!child && (child.revalidate < fresh || (child.expire ?? Infinity) < expire)
   );
+}
+
+// A newly generated result pays whole seconds of origin time (HTTP Age).
+// A hit can pass on only whole seconds remaining before its existing deadline.
+function propagatedAgeSec(ageMs: number, generated = false): number {
+  const seconds = Math.max(0, ageMs / 1000);
+  return generated ? Math.floor(seconds) : Math.ceil(seconds);
 }
 
 // Only retain generations for active reads. A delete invalidates the old
@@ -370,7 +396,7 @@ async function writeTiers(
   metaOpts?: {
     previousHash?: string | null;
     reason?: "miss" | "ttl-swr" | "pre-expiry";
-    isStillFresh?: boolean;
+    freshUntil?: number;
     skipWriteIfUnchangedWhenFresh?: boolean;
     onRevalidated?: (event: R2RevalidationEvent) => void | Promise<void>;
   }
@@ -399,8 +425,8 @@ async function writeTiers(
 
     if (
       !changed &&
-      metaOpts?.isStillFresh &&
-      metaOpts.skipWriteIfUnchangedWhenFresh
+      metaOpts?.skipWriteIfUnchangedWhenFresh &&
+      Date.now() < (metaOpts.freshUntil ?? 0)
     ) {
       const event: R2RevalidationEvent = {
         key: r2Key,
@@ -472,10 +498,8 @@ export type ReadDataCacheOptions = {
    */
   propagateLife?: boolean;
   /**
-   * When `true` during a pre-expiry refresh (`isOnDemandRevalidate` while
-   * `ageMs < revalidateMs`), skip L3 `r2.put()` if the recomputed `contentHash`
-   * matches the existing R2 object. TTL-expired SWR refreshes ALWAYS renew R2
-   * `cachedAt` to prevent cross-PoP origin storms.
+   * On a forced load, compare with R2 and skip an identical write only
+   * if the previous entry's tags and TTL are still fresh at write time.
    */
   skipWriteIfUnchangedWhenFresh?: boolean;
   /** Optional hook notified on every L3 R2 write or content-hash revalidation outcome. */
@@ -510,40 +534,60 @@ function resolveEffectiveLife(options?: ReadDataCacheOptions): {
  * Low-level 3-tier data cache read-through primitive with SWR, tag invalidation,
  * and stale-if-error fallback.
  */
-export async function readDataCache<T>(
+export function readDataCache<T>(
   key: string,
   load: () => Promise<T>,
   options?: ReadDataCacheOptions
 ): Promise<T> {
+  return readThrough(key, load, options);
+}
+
+async function readThrough<T>(
+  key: string,
+  load: () => Promise<T>,
+  options?: ReadDataCacheOptions,
+  plan?: ValuePlan
+): Promise<T> {
+  const ctx = getRequestCacheContext();
+  const boundary =
+    plan?.boundary ??
+    (options?.scope !== "private" && ctx?.verifiedScope
+      ? "anonymous"
+      : undefined);
+  const accepts = (value: unknown) =>
+    plan?.kind !== "component" || typeof value === "string";
   const tags = normalizeTags(options?.tags);
   if (tags.length > 0) {
     cacheTag(...tags);
   }
 
-  const now = Date.now();
   const { life, revalidateMs, expireMs } = resolveEffectiveLife(options);
   const shouldPropagateLife =
     options?.propagateLife ?? options?.life !== undefined;
-  const propagateRemainingLife = (createdAtMs: number): void => {
+  const propagateRemainingLife = (read: DataRead<T>): void => {
     if (!shouldPropagateLife) return;
-    const ageSec = Math.max(0, (now - createdAtMs) / 1000);
+    const ageMs = Math.max(0, Date.now() - read.at);
+    const ageSec =
+      read.generated && options?.life
+        ? propagatedAgeSec(ageMs, true)
+        : ageMs / 1000;
     cacheLife({
       stale: Math.max(0, life.stale - ageSec),
-      revalidate: Math.max(0, life.revalidate - ageSec),
-      expire: Math.max(0, life.expire - ageSec),
+      revalidate: Math.max(0, revalidateMs / 1000 - ageSec),
+      expire: Math.max(0, expireMs / 1000 - ageSec),
     });
   };
 
   if (options?.scope === "private") noStore();
   if (
+    ctx?.valueCacheDisabled ||
     options?.enabled === false ||
     life.revalidate <= 0 ||
     (options?.ttlMs !== undefined &&
       options.life === undefined &&
       options.ttlMs <= 0)
   ) {
-    noStore();
-    return load();
+    return runLive(load, boundary);
   }
 
   // Private scope stays strictly within the active request; never touches L1/L2/L3.
@@ -559,13 +603,23 @@ export async function readDataCache<T>(
     getRequestCacheContext()?.tagManifestEnabled ??
     true;
   const staleIfErrorMs = options?.staleIfErrorMs ?? DEFAULT_STALE_IF_ERROR_MS;
-  const ctx = getRequestCacheContext();
   const r2 =
     options?.r2 === false || options?.storage === false
       ? null
       : (options?.storage ?? ctx?.r2 ?? null);
+  // Explicitly checking a durable manifest is separate from persisting a
+  // component or a scoped value. The default L1-only path does no remote I/O.
+  const tagStore =
+    r2 ??
+    (plan && options?.tagManifest === true && ctx?.tagManifestEnabled
+      ? ctx.r2
+      : null);
   const requestToken = options?.requestToken ?? ctx?.requestToken ?? null;
-  const localKey = localCacheKey("dataVersion", key, l2Override, r2);
+  const localKey = localCacheKey("dataVersion", key, l2Override, tagStore);
+  if (ctx?.isOnDemandRevalidate) {
+    activeFills.delete(localKey);
+    inFlightLoads.delete(localKey);
+  }
   const bypassReads =
     Boolean(ctx?.isOnDemandRevalidate) ||
     (tags.length > 0 && hasPendingRevalidatedTag(tags));
@@ -575,7 +629,7 @@ export async function readDataCache<T>(
   // and privacy bounds. Apply the outcome in each caller's own context.
   const observe = (read: DataRead<T>): T => {
     if (read.tags !== tags && read.tags.length) cacheTag(...read.tags);
-    propagateRemainingLife(read.at);
+    propagateRemainingLife(read);
     if (read.nestedLife) cacheLife(read.nestedLife);
     if (read.skip) noStore();
     return read.value;
@@ -590,16 +644,22 @@ export async function readDataCache<T>(
     const work = runWithDetachedCacheObservations(() =>
       withDataFill(localKey, async (current) => {
         try {
-          const storedAt = getFreshCacheTimestamp(entryTags, r2);
-          const fresh = await runLoader(load);
+          const storedAt = getFreshCacheTimestamp(entryTags, tagStore);
+          const fresh = await runLoader(load, boundary);
           const allTags = mergeEntryTags(entryTags, fresh.tags);
+          const ageMs = Math.max(0, Date.now() - storedAt);
           if (
             !current() ||
             fresh.skip ||
+            ageMs >= expireMs ||
             tighterLife(fresh.nestedLife, life.revalidate, life.expire) ||
             (tagManifestEnabled !== false &&
-              evaluateIsolateTagStateSync(allTags, storedAt, undefined, r2) !==
-                "fresh")
+              evaluateIsolateTagStateSync(
+                allTags,
+                storedAt,
+                undefined,
+                tagStore
+              ) !== "fresh")
           )
             return;
           setL1Entry(
@@ -613,13 +673,12 @@ export async function readDataCache<T>(
             storedAt,
             allTags,
             fresh.value,
-            life.expire,
+            (expireMs - ageMs) / 1000,
             l2Override ?? false,
             r2,
             {
               previousHash,
               reason: "ttl-swr",
-              isStillFresh: false,
               onRevalidated: options?.onRevalidated,
             }
           );
@@ -633,14 +692,29 @@ export async function readDataCache<T>(
 
   // 1. L1 isolate memory (bounded LRU)
   const hitL1 = bypassReads ? undefined : getL1Entry(localKey, useL1);
-  if (hitL1) {
+  if (hitL1 && accepts(hitL1.value)) {
     const allTags = mergeEntryTags(tags, hitL1.tags);
-    const tagState = await evaluateTagState(allTags, hitL1.at, {
-      enabled: tagManifestEnabled,
-      r2: r2 ?? false,
-      nowMs: now,
-    });
-    const ageMs = now - hitL1.at;
+    // A manifest read can yield to a forced fill even on an L1 hit. Only
+    // register a generation when validation can actually perform I/O.
+    const tagState =
+      tagManifestEnabled && allTags.length
+        ? await withDataFill(localKey, async (current) => {
+            const state = await evaluateTagState(allTags, hitL1.at, {
+              enabled: true,
+              r2: tagStore ?? false,
+            });
+            return current() ? state : null;
+          })
+        : "fresh";
+    if (!tagState) {
+      return observe({
+        ...hitL1,
+        tags: allTags,
+        value: hitL1.value as T,
+        skip: true,
+      });
+    }
+    const ageMs = Date.now() - hitL1.at;
     if (tagState === "fresh" && ageMs < revalidateMs) {
       return observe({ at: hitL1.at, tags: allTags, value: hitL1.value as T });
     }
@@ -688,14 +762,13 @@ export async function readDataCache<T>(
     // 2. L2 caches.default (local POP shared across isolates)
     const hitL2 =
       bypassReads || !l2Override ? null : await readL2<T>(key, l2Override);
-    if (hitL2) {
+    if (hitL2 && accepts(hitL2.value)) {
       const allTags = mergeEntryTags(tags, hitL2.tags);
       const tagState = await evaluateTagState(allTags, hitL2.at, {
         enabled: tagManifestEnabled,
-        r2: r2 ?? false,
-        nowMs: now,
+        r2: tagStore ?? false,
       });
-      const ageMs = now - hitL2.at;
+      const ageMs = Date.now() - hitL2.at;
       if (!current()) return { ...hitL2, skip: true };
       if (tagState !== "expired" && ageMs < expireMs) {
         setL1Entry(
@@ -724,7 +797,7 @@ export async function readDataCache<T>(
     // 3. L3 R2 durable cross-POP JSON store
     let existingL3ForRevalidate: {
       contentHash: string | null;
-      isStillFresh: boolean;
+      freshUntil: number;
     } | null = null;
 
     if (
@@ -734,20 +807,25 @@ export async function readDataCache<T>(
         options?.onRevalidated)
     ) {
       const hitL3 = await readL3<T>(r2, key);
-      if (hitL3) {
+      if (hitL3 && accepts(hitL3.value)) {
+        const allTags = mergeEntryTags(tags, hitL3.tags);
         if (bypassReads) {
           existingL3ForRevalidate = {
             contentHash: hitL3.contentHash,
-            isStillFresh: now - hitL3.at < revalidateMs,
+            freshUntil:
+              options?.skipWriteIfUnchangedWhenFresh && hitL3.contentHash
+                ? await refreshDeadline(allTags, hitL3.at, revalidateMs, {
+                    enabled: tagManifestEnabled,
+                    r2,
+                  })
+                : 0,
           };
         } else {
-          const allTags = mergeEntryTags(tags, hitL3.tags);
           const tagState = await evaluateTagState(allTags, hitL3.at, {
             enabled: tagManifestEnabled,
             r2,
-            nowMs: now,
           });
-          const ageMs = now - hitL3.at;
+          const ageMs = Date.now() - hitL3.at;
           if (!current()) return { ...hitL3, skip: true };
           if (tagState === "fresh" && ageMs < revalidateMs) {
             setL1Entry(
@@ -805,17 +883,29 @@ export async function readDataCache<T>(
 
     // 4. Blocking origin load with stale-if-error resilience
     try {
-      const storedAt = getFreshCacheTimestamp(tags, r2);
-      const loaded = await runLoader(load);
+      const storedAt = getFreshCacheTimestamp(tags, tagStore);
+      const loaded = await runLoader(load, boundary);
       const { value, nestedLife } = loaded;
       const allTags = mergeEntryTags(tags, loaded.tags);
-      const result = { value, at: storedAt, tags: allTags, nestedLife };
+      const result = {
+        value,
+        at: storedAt,
+        tags: allTags,
+        nestedLife,
+        generated: true,
+      };
+      const ageMs = Math.max(0, Date.now() - storedAt);
       if (
         !current() ||
         loaded.skip ||
+        ageMs >= expireMs ||
         (tagManifestEnabled !== false &&
-          evaluateIsolateTagStateSync(allTags, storedAt, undefined, r2) !==
-            "fresh")
+          evaluateIsolateTagStateSync(
+            allTags,
+            storedAt,
+            undefined,
+            tagStore
+          ) !== "fresh")
       ) {
         return { ...result, skip: true };
       }
@@ -833,13 +923,13 @@ export async function readDataCache<T>(
             storedAt,
             allTags,
             value,
-            life.expire,
+            (expireMs - ageMs) / 1000,
             l2Override ?? false,
             r2,
             {
               previousHash: existingL3ForRevalidate?.contentHash ?? null,
               reason: existingL3ForRevalidate ? "pre-expiry" : "miss",
-              isStillFresh: existingL3ForRevalidate?.isStillFresh ?? false,
+              freshUntil: existingL3ForRevalidate?.freshUntil,
               skipWriteIfUnchangedWhenFresh:
                 options?.skipWriteIfUnchangedWhenFresh,
               onRevalidated: options?.onRevalidated,
@@ -858,7 +948,7 @@ export async function readDataCache<T>(
             staleErrorBackup.tags,
             staleErrorBackup.at,
             undefined,
-            r2
+            tagStore
           ) !== "expired")
       ) {
         return { ...staleErrorBackup, skip: true };
@@ -878,13 +968,13 @@ export type CachedLoaderOptions<TArgs extends unknown[]> = {
   l1?: boolean;
   /** Optional per-loader cap (bytes) on estimated V8 heap size eligible for L1 RAM storage (defaults to `config.maxIsolateItemBytes`). */
   maxL1ItemBytes?: number;
-  /** Enable/disable PoP L2 Cache API tier or supply a custom `SharedCacheLike` (`false` skips L2). Defaults to `true`. */
+  /** Enable PoP L2 or supply a custom adapter. On by default for public values only. */
   l2?: boolean | SharedCacheLike | null;
   /** Optional pluggable L3 durable store override (`false` disables L3). */
   storage?: R2BucketLike | false | null;
   /** Enable/disable in-flight promise coalescing (`false` disables coalescing). Defaults to `true`. */
   coalesce?: boolean;
-  /** Enable/disable tag-manifest checks (`false` skips tag-manifest checks). Defaults to `true`. */
+  /** Set false to skip tag checks. For user/tenant values, true opts into durable marker reads when bound; otherwise checks are local. */
   tagManifest?: boolean;
   /** Logical loader name (prefixed onto the key). */
   name: string;
@@ -894,9 +984,9 @@ export type CachedLoaderOptions<TArgs extends unknown[]> = {
   life?: CacheLifeProfileName | CacheLife;
   /** Static or argument-derived cache tags (automatically propagated to outer HTML / API responses). */
   tags?: readonly string[] | ((...args: TArgs) => readonly string[]);
-  /** `"public"` (shared across requests) or `"private"` (per-request only). */
-  scope?: CacheScope;
-  /** Enable/disable L3 R2 persistence. Defaults to `true`. */
+  /** Public by default. Private means request-only. User/tenant require a matching verified scope, default to L1 only and never persist to R2. */
+  scope?: CacheScope | "user" | "tenant";
+  /** Public loaders persist by default when bound. Ignored for all other scopes. */
   r2?: boolean;
   /** Propagate `life` upward via minimum-wins `cacheLife` rules. Defaults to `true` when `life` is set. */
   propagateLife?: boolean;
@@ -917,6 +1007,9 @@ export function cachedLoader<TArgs extends unknown[], TResult>(
   options: CachedLoaderOptions<TArgs>,
   fn: (...args: TArgs) => Promise<TResult>
 ): (...args: TArgs) => Promise<TResult> {
+  if (options.scope === "user" || options.scope === "tenant") {
+    return createPartitionedReader("scoped-loader", options, fn);
+  }
   if (options.scope === "private") {
     const perRequest = requestCache(fn);
     return async (...args: TArgs): Promise<TResult> => {
@@ -929,7 +1022,10 @@ export function cachedLoader<TArgs extends unknown[], TResult>(
       if (options.life !== undefined && options.propagateLife !== false) {
         cacheLife(options.life);
       }
-      return options.enabled === false ? fn(...args) : perRequest(...args);
+      return options.enabled === false ||
+        getRequestCacheContext()?.valueCacheDisabled
+        ? fn(...args)
+        : perRequest(...args);
     };
   }
 
@@ -944,8 +1040,10 @@ export function cachedLoader<TArgs extends unknown[], TResult>(
           ? buildCachedArgsKey([options.name], args, "loader")
           : options.name;
     if (fullKey === null) {
-      noStore();
-      return fn(...args);
+      return runLive(
+        () => fn(...args),
+        getVerifiedScope() ? "anonymous" : undefined
+      );
     }
     const tags =
       typeof options.tags === "function"
@@ -965,6 +1063,61 @@ export function cachedLoader<TArgs extends unknown[], TResult>(
       r2: options.r2,
       propagateLife: options.propagateLife,
     });
+  };
+}
+
+/** Cache a finished HTML fragment, not a live JSX tree, stream or Response. */
+export type CachedComponentOptions<TArgs extends unknown[]> = Pick<
+  CachedLoaderOptions<TArgs>,
+  | "name"
+  | "key"
+  | "tags"
+  | "life"
+  | "enabled"
+  | "l1"
+  | "maxL1ItemBytes"
+  | "coalesce"
+  | "tagManifest"
+> &
+  (
+    | { scope: "public"; l2?: boolean | SharedCacheLike; r2?: boolean }
+    | { scope: "user" | "tenant"; l2?: boolean | SharedCacheLike }
+    | { scope: "private" }
+  );
+
+/**
+ * Memoize server-rendered HTML by name, build and props. The scope is explicit:
+ * public (anonymous), private (one request), or a verified user/tenant. Only
+ * public fragments can opt into R2. Pass every public variant as an argument.
+ */
+export function cachedComponent<TArgs extends unknown[]>(
+  options: CachedComponentOptions<TArgs>,
+  render: (...args: TArgs) => string | Promise<string>
+): (...args: TArgs) => Promise<string> {
+  return createPartitionedReader("component", options, async (...args) => {
+    const html = await render(...args);
+    if (typeof html !== "string") {
+      throw new TypeError("cachedComponent requires rendered HTML as a string");
+    }
+    return html;
+  });
+}
+
+function createPartitionedReader<TArgs extends unknown[], TResult>(
+  kind: "component" | "scoped-loader",
+  options: CachedLoaderOptions<TArgs>,
+  load: (...args: TArgs) => Promise<TResult>
+): (...args: TArgs) => Promise<TResult> {
+  const plan = compileValuePolicy(kind, options);
+  return async (...args) => {
+    const entry = plan(...args);
+    if (!entry) {
+      return runLive(
+        () => load(...args),
+        options.scope === "public" ? "anonymous" : undefined
+      );
+    }
+    return readThrough(entry.key, () => load(...args), entry.options, entry);
   };
 }
 
@@ -1066,7 +1219,7 @@ type CachedEnvelope<T> = {
 type CachedOutcome<T> = {
   value: T;
   policy: DataCachePolicy | "skip";
-  ageMs?: number;
+  ageSec?: number;
   nestedLife?: CacheLife;
   tags?: string[];
 };
@@ -1074,7 +1227,7 @@ type CachedOutcome<T> = {
 function observeCached<T>(outcome: CachedOutcome<T>): T {
   if (outcome.tags?.length) cacheTag(...outcome.tags);
   if (outcome.nestedLife) cacheLife(outcome.nestedLife);
-  bubbleDataCachePolicy(outcome.policy, outcome.ageMs);
+  bubbleDataCachePolicy(outcome.policy, outcome.ageSec);
   return outcome.value;
 }
 
@@ -1099,7 +1252,7 @@ function mergeEntryTags(tags: string[], stored: string[]): string[] {
 
 function bubbleDataCachePolicy(
   policy: DataCachePolicy | "skip",
-  ageMs = 0
+  age = 0
 ): void {
   if (policy === "skip" || policy.revalidate <= 0 || policy.enabled === false) {
     noStore();
@@ -1114,7 +1267,6 @@ function bubbleDataCachePolicy(
   }
   const revalidate = Math.max(1, Math.floor(policy.revalidate));
   const swr = Math.max(0, Math.floor(policy.swr ?? 0));
-  const age = Math.max(0, Math.floor(ageMs / 1000));
   cacheLife({
     revalidate: Math.max(0, revalidate - age),
     expire: Math.max(0, revalidate + swr - age),
@@ -1135,23 +1287,6 @@ function storedPolicy(
     ...(l2 === false ? { l2: false } : {}),
     ...(storage === false ? { storage: false } : {}),
   };
-}
-
-function buildCachedArgsKey(
-  keyPrefix: readonly (string | number)[],
-  args: readonly unknown[],
-  kind = "cached"
-): string | null {
-  try {
-    const serialized = serializeDataEnvelope({
-      at: 0,
-      value: [keyPrefix, args],
-    });
-    return `${kind}:${sha256HexSync(serialized)}`;
-  } catch {
-    // Distinct cycles, class instances or functions must not alias by arity.
-    return null;
-  }
 }
 
 /**
@@ -1175,15 +1310,19 @@ export function cached<TArgs extends unknown[], TResult>(
   return async (...args: TArgs): Promise<TResult> => {
     const ctx = getRequestCacheContext();
     const verified = getVerifiedScope();
+    const boundary =
+      verified && staticPolicy && staticPolicy.scope !== "private"
+        ? "anonymous"
+        : undefined;
     const baseKey = buildCachedArgsKey(keyPrefix, args);
 
     if (
+      ctx?.valueCacheDisabled ||
       baseKey === null ||
       staticPolicy?.enabled === false ||
       (staticPolicy && staticPolicy.revalidate <= 0)
     ) {
-      noStore();
-      return fn(...args);
+      return runLive(() => fn(...args), boundary);
     }
 
     // If statically marked private and no gateway-verified scope exists, stay strictly per-request.
@@ -1193,10 +1332,12 @@ export function cached<TArgs extends unknown[], TResult>(
       return value;
     }
 
-    const privateScopeKey =
-      verified && (!staticPolicy || staticPolicy.scope === "private")
-        ? `priv:${verifiedPartition(verified)}:${baseKey}`
-        : null;
+    let privateScopeKey: string | null = null;
+    if (verified && (!staticPolicy || staticPolicy.scope === "private")) {
+      const partition = reusablePartition(verified);
+      if (!partition) return runLive(() => fn(...args));
+      privateScopeKey = `priv:${partition}:${baseKey}`;
+    }
     const storageKey =
       staticPolicy?.scope === "private" && privateScopeKey
         ? privateScopeKey
@@ -1217,11 +1358,17 @@ export function cached<TArgs extends unknown[], TResult>(
       staticPolicy?.storage === false
         ? null
         : (staticPolicy?.storage ?? ctx?.r2 ?? null);
-    const now = Date.now();
     const shared = resolveSharedCache(l2Override);
     const memoryKey = (key: string) =>
       localCacheKey("dataVersion", key, shared, r2);
     const flightKey = memoryKey(candidateKeys[0]!);
+    if (ctx?.isOnDemandRevalidate) {
+      for (const candidate of candidateKeys) {
+        const key = memoryKey(candidate);
+        activeFills.delete(key);
+        pendingPolicies.delete(key);
+      }
+    }
     const staticTags = normalizeTags(staticPolicy?.tags);
     const bypassReads =
       Boolean(ctx?.isOnDemandRevalidate) ||
@@ -1247,7 +1394,7 @@ export function cached<TArgs extends unknown[], TResult>(
         withDataFill(refreshKey, async (current) => {
           try {
             const storedAt = getFreshCacheTimestamp(entryTags, r2);
-            const loaded = await runLoader(() => fn(...args));
+            const loaded = await runLoader(() => fn(...args), boundary);
             const fresh = loaded.value;
             const resolved =
               typeof policyOrResolver === "function"
@@ -1286,7 +1433,11 @@ export function cached<TArgs extends unknown[], TResult>(
             const expireSec =
               Math.max(1, Math.floor(resolved.revalidate)) +
               Math.max(0, Math.floor(resolved.swr ?? 0));
-            if (tighterLife(loaded.nestedLife, resolved.revalidate, expireSec))
+            const ageSec = propagatedAgeSec(Date.now() - storedAt, true);
+            if (
+              ageSec >= expireSec ||
+              tighterLife(loaded.nestedLife, resolved.revalidate, expireSec)
+            )
               return;
             const envelope: CachedEnvelope<TResult> = {
               __remixCachedEnvelope: true,
@@ -1314,13 +1465,12 @@ export function cached<TArgs extends unknown[], TResult>(
               storedAt,
               cleanTags,
               envelope,
-              expireSec,
+              expireSec - ageSec,
               resolved.l2 ?? l2Override,
               useR2,
               {
                 previousHash,
                 reason: "ttl-swr",
-                isStillFresh: false,
               }
             );
           } finally {
@@ -1349,10 +1499,9 @@ export function cached<TArgs extends unknown[], TResult>(
       const tagState = await evaluateTagState(allTags, at, {
         enabled: policy.tagManifest ?? tagManifestOpt,
         r2: r2 ?? false,
-        nowMs: now,
       });
       if (current && !current()) return { value: rawVal.value, policy: "skip" };
-      const ageMs = Math.max(0, now - at);
+      const ageMs = Math.max(0, Date.now() - at);
       const revalidateMs = Math.max(1, Math.floor(policy.revalidate)) * 1000;
       const expireMs =
         (Math.max(1, Math.floor(policy.revalidate)) +
@@ -1392,7 +1541,7 @@ export function cached<TArgs extends unknown[], TResult>(
         return {
           value: rawVal.value,
           policy: { ...policy, tags: allTags },
-          ageMs,
+          ageSec: propagatedAgeSec(ageMs),
         };
       }
 
@@ -1413,15 +1562,19 @@ export function cached<TArgs extends unknown[], TResult>(
     // 1. L1 isolate memory (works even if outer route already called noStore())
     if (!bypassReads && useL1) {
       for (const entryKey of candidateKeys) {
-        const hitL1 = getL1Entry(memoryKey(entryKey), useL1);
+        const key = memoryKey(entryKey);
+        const hitL1 = getL1Entry(key, useL1);
         if (!hitL1) continue;
-        const res = await evaluateCandidate(
-          hitL1.at,
-          hitL1.tags,
-          hitL1.value,
-          "L1",
-          undefined,
-          entryKey
+        const res = await withDataFill(key, (current) =>
+          evaluateCandidate(
+            hitL1.at,
+            hitL1.tags,
+            hitL1.value,
+            "L1",
+            undefined,
+            entryKey,
+            current
+          )
         );
         if (res) return observeCached(res);
       }
@@ -1482,7 +1635,7 @@ export function cached<TArgs extends unknown[], TResult>(
         // 4. Origin load + payload-aware dynamic policy decision
         try {
           const storedAt = getFreshCacheTimestamp(staticTags, r2);
-          const loaded = await runLoader(() => fn(...args));
+          const loaded = await runLoader(() => fn(...args), boundary);
           const { value, nestedLife } = loaded;
           const resolved =
             typeof policyOrResolver === "function"
@@ -1524,11 +1677,21 @@ export function cached<TArgs extends unknown[], TResult>(
           const expireSec =
             Math.max(1, Math.floor(normalizedPolicy.revalidate)) +
             Math.max(0, Math.floor(normalizedPolicy.swr ?? 0));
+          const ageSec = propagatedAgeSec(Date.now() - storedAt, true);
+          if (ageSec >= expireSec) {
+            return { value, policy: "skip", tags: cleanTags, nestedLife };
+          }
+          const outcome = {
+            value,
+            policy: normalizedPolicy,
+            nestedLife,
+            ageSec,
+          };
           if (
             (normalizedPolicy.scope === "private" && !verified) ||
             tighterLife(nestedLife, normalizedPolicy.revalidate, expireSec)
           ) {
-            return { value, policy: normalizedPolicy, nestedLife };
+            return outcome;
           }
           const envelope: CachedEnvelope<TResult> = {
             __remixCachedEnvelope: true,
@@ -1559,14 +1722,14 @@ export function cached<TArgs extends unknown[], TResult>(
                 storedAt,
                 cleanTags,
                 envelope,
-                expireSec,
+                expireSec - ageSec,
                 resolved.l2 ?? l2Override,
                 useR2
               )
             );
           }
 
-          return { value, policy: normalizedPolicy, nestedLife };
+          return outcome;
         } catch (error) {
           const backup = staleErrorRef.current;
           if (

@@ -5,7 +5,7 @@ status: note
 
 # Architectural Decisions, Evaluated Solutions & Setbacks Log
 
-> [!info] See [[CHANGELOG]] for behavior changes since each decision.
+> [!info] See [[CACHE_STRATEGY]] for the current contract and [[CHANGELOG]] for behavior changes since each decision.
 
 This document records the key architectural decisions made while designing and hardening `remix-cloudflare-cache` for Remix 3 + Cloudflare Workers, **which alternatives were evaluated and rejected**, and **every concrete runtime/bundler/platform setback we encountered** so we never re-litigate or rediscover the same traps.
 
@@ -26,6 +26,7 @@ This document records the key architectural decisions made while designing and h
 | [ADR-09](#adr-09-static-frame-prerendering-pattern-a--b--20000-file-asset-budget-guard) | Static `<Frame>` switching & Cloudflare Static Assets limits | **Pattern A (`loading="lazy"`) + Pattern B (`remix-cloudflare-cache/client`) + `auditStaticAssetsBudget`** | Adopted |
 | [ADR-10](#adr-10-verified-runtime-bundler--platform-setbacks-log) | Verified platform/tooling gotchas | Permanent anti-regression checklist | Reference |
 | [ADR-14](#adr-14-cache-hardening-review-decisions-2026-12-15) | Hardening review: isolation, dispatch, key safety, tag fallback, TTL, fetch/private semantics | **Fail closed on unscoped private cache; representation-aware dispatch; durable per-tag fallback; age-aware L2** | Adopted |
+| [ADR-15](#adr-15-rendered-values-and-personalization) | Component and per-user reuse | Share the value cache, isolate identities and keep the surrounding response private | Adopted |
 
 ---
 
@@ -137,6 +138,16 @@ Cloudflare Workers has **three distinct cache planes** that do **NOT** share inv
 | **`caches.default` (Workers Cache API)** | PoP-local, custom-domain zone only (no-op on `*.workers.dev`) | **Yes, with caveats**: `{ files }` on all plans; **`{ tags }` / `{ prefixes }` require Enterprise** | R2 O(1) `tag-manifest` (`revalidateTag`/`updateTag`) on Free/Pro/Business; optional `createCloudflareZonePurgeAdapter` on Enterprise |
 | **Per-User Private Cache (`scope: "private"`)** | User/session-scoped L1 + L2 (`priv:<subHash>:<epoch>`) | Never needed (`$0` Purge API, `0` KV writes) | Stateless WebCrypto HMAC `__rc_ep` Cookie-Epoch rotation (`createCookieEpochManager`) |
 
+### Forced renders and freshness
+
+`isOnDemandRevalidate` skips ordinary hits and older in-flight results. A forced HTML or API render does not need a preliminary R2 read unless you request a change notification (`onRevalidated`) or set `skipWriteIfUnchangedWhenFresh`. With the latter, a matching hash saves a write only while the old tags and TTL are fresh. If the TTL expires while the new body streams, even identical bytes need a new timestamp. A native `cf-edge` subrequest bypasses the CDN for that fetch; this does not purge the zone cache.
+
+Within one isolate, a forced render marks older fills for the same key as superseded. A delayed hit can finish for its original caller without populating another cache. This check covers writes before dispatch, including background refreshes, and works even when the Worker clock is frozen. It cannot recall a write already sent to storage or order writes across isolates. Use durable invalidation markers and the appropriate edge invalidator across requests.
+
+Browser and shared lifetimes are independent. A browser `max-age=0` can coexist with a positive CDN lifetime. Explicit shared limits cap reuse, including in R2. For example, `Age: 8` and `CDN-Cache-Control: public, max-age=10` leave two seconds. R2 hits advance `Age` and retain the full lifetime; action hits send the remaining lifetime instead. Stale responses cannot extend a grace or stale-if-error deadline.
+
+For a new loader result, count whole seconds of origin work so a clock tick during a one-second load does not disable caching. When a parent embeds a cache hit, it inherits only whole seconds left on the stored value. If the child has 200 ms left, the current request can use it but the parent cannot advertise another second of freshness.
+
 ### Cookie-Epoch Security Trade-Off (`cookie-epoch.ts`)
 
 - **Fresh authenticated session (no `__rc_ep` cookie yet)**: deterministically resolves to `<subjectHash>:0` so `GET` responses never emit `Set-Cookie` and stay cacheable.
@@ -166,11 +177,11 @@ Cloudflare Workers has **three distinct cache planes** that do **NOT** share inv
 ### Two Static `<Frame>` Patterns (Zero Custom `<Link>` Required)
 
 1. **Pattern A — Partial Prerendering (PPR)**: Static CDN page renders `<Frame loading="lazy" src="/frames/..." fallback={<div>...</div>} />`. Verified against real Remix 3.4 `renderToStream()`: `resolveFrame` runs `0` times at build time and only the fallback element is baked into static HTML. _(Requirement: `fallback` must be a real DOM element like `<div>` so Remix's `IntersectionObserver` can attach to it.)_
-2. **Pattern B — Persistent Static Panes (`/_frames/<target>/*`)**: [`src/client.ts`](../src/client.ts) (`remix-cloudflare-cache/client`, zero `node:*` imports) provides `createStaticFrameResolver` and `createStaticFramePrefetch` for `app/client/entry.ts`, rewriting `GET` requests for declared `staticFrames` to `/_frames/<target>/<path>/` while keeping 100% vanilla `<a href="..." data-rmx-target="docs-pane">` links and clean browser URLs. [`src/prerender.ts`](../src/prerender.ts) supports `staticFrames` to emit `/_frames/<target>/<path>/index.html`.
+2. **Pattern B — Persistent Static Panes (`/_frames/<target>/*`)**: `createStaticFrameResolver` and `createStaticFramePrefetch` rewrite GET requests for declared targets without changing the browser URL. Both use directory URLs by default. Pass `htmlHandling: "none"` for the exact `/_frames/<target>/<path>/index.html` file. See [[BUILD_AND_DEPLOY]] for eligibility and recovery.
 
 ### Cloudflare Static Assets Budget Guard
 
-Alchemy & Cloudflare enforce **20,000 files** and **25 MiB per single file** per Workers Static Assets deployment (`@alchemy.run/cloudflare/src/Workers/Assets.ts:20-21`).
+Cloudflare allows **20,000 files on Free**, **100,000 on Paid** and **25 MiB per file**. Check the uploader's own limit before raising the conservative default. See [[STATIC_DELIVERY_AND_COST]] for the separate rewrite budget.
 
 - `auditStaticAssetsBudget()` and `prerenderStaticRoutes()` fail fast **before rendering** if planned files exceed `19,500` (500-file headroom), fail if any file exceeds `25 MiB`, and warn at `15,000` (75%).
 - Long-tail high-cardinality slugs belong on Tier 2 R2/Edge ISR, never Tier 1 static prerendering.
@@ -227,7 +238,7 @@ Concrete bugs encountered and fixed during development — consult before modify
   - **Topology B (URL-less negotiated via cookie / `Accept-Language` at `/dashboard`)**: Never key on raw `Accept-Language` (thousands of browser permutations collapse hit rate). Quantize via `createI18nRouter()` (`remix-cloudflare-cache/i18n`) into a closed locale set (`N` buckets), inject `/loc:<locale>` into `createFrameCacheKey()` ONLY when `fromUrl === false`, propagate the resolved locale across outer documents and internal SSR `<Frame>`s in lockstep, stamp `Content-Language`, and append `Vary: Accept-Language, Cookie` only on negotiated (`fromUrl === false`) responses.
 - **Downsides of Topology B**:
   - Cannot use `$0` static CDN prerendering (same URL serves multiple bodies).
-  - On Cloudflare 2-entrypoint Workers (`EdgeCache`), `Vary: Accept-Language` / `Vary: Cookie` are scrubbed by Workers Caching — Topology B must resolve the quantized locale in the uncached `default` gateway and pass it as `ctx.props.locale` to `EdgeCache`. Prefer Topology A whenever URLs are public.
+  - For `EdgeCache`, resolve the locale in the uncached gateway and pass it as `ctx.props.locale`. An unkeyed `Vary` field makes a response `private, no-store`, including for concurrent followers. Set `preserveVaryHeaders` only for fields the edge key already covers. The guard retains `Vary: Origin` for non-wildcard CORS responses. The HTML gateway adds `X-Remix-Frame`, `X-Remix-Target`, `Accept` and `RSC` to the outward `Vary` so downstream caches can distinguish documents and fragments.
 
 ---
 
@@ -239,7 +250,7 @@ A post-implementation review hardened several cache boundaries. These are now in
 2. **Lane dispatch uses representation, not just lane name**: `priv` and `seg` lanes carry both HTML and API traffic; `createCloudflareEntrypoints()` checks `__remixCacheRep` (`html` / `frame` / `data`) so scoped or segment HTML always reaches `handleHtml`.
 3. **Path segments stay URL-safe**: `canonicalizePathname()` re-encodes decoded `%2F`, `%3F`, `%23`, and `%5C`. Callers whose router treats trailing-slash aliases differently must redirect them before cache lookup.
 4. **Per-tag markers are the durable source of truth**: when `_snapshot/manifest.json` is absent, `evaluateTagState()` checks for per-tag markers via `list()` when the store supports it and falls back to per-tag reads. Snapshot compaction is an optimization and its failure does not block edge invalidation after successful per-tag writes.
-5. **L2 freshness is age-aware**: `cache()` L2 hits compute age from `x-rc-stored-at`; expired entries are not returned as fresh `L2-HIT`s and L1 backfills receive only the remaining TTL.
+5. **L2 freshness is age-aware**: `cache()` uses `x-rc-filled-at` for lifetime and `x-rc-stored-at` for invalidation. L1 backfills receive only the remaining TTL after the read.
 6. **Outbound credentials bypass caching**: `cachedFetch()` skips storage and deduplication for requests with `Authorization` or `Cookie`, including when a caller overrides `keyHeaders`. See [[API_CALLS_AND_ENDPOINTS]].
 7. **Private data and scoped responses are request/browser isolated**: `readDataCache(..., { scope: "private" })` uses a stable per-request memo map and propagates `cacheLife`; scoped private responses emit `Vary: Cookie`.
 8. **Tag-stale R2 entries are bounded**: HTML, API, and scoped stores require `ageSec < freshSec + staleSec` even when a tag is soft-stale.
@@ -249,3 +260,9 @@ A post-implementation review hardened several cache boundaries. These are now in
 12. **Dynamic private `cached()` entries are readable**: policy resolvers returning `scope: "private"` read/write the same per-verified-scope key instead of missing every cache hit.
 13. **Alchemy DO binding names stay distinct**: `bindingName` maps to the Alchemy `name` while `className` maps to the Durable Object export class.
 14. **`cachedFetch` bounds request/response buffering**: oversized `ReadableStream` bodies are teed for the bypass fetch, and `maxResponseBytes` (default 10 MiB) aborts clone capture without buffering the full upstream response.
+
+## ADR-15: Rendered values and personalization
+
+Cache finished strings through the same read-through path as data. `value-policy.ts` decides identity, storage permissions and key dimensions. `data-cache.ts` owns I/O, eviction, lifetime checks, coalescing and refresh. A second fragment store would duplicate invalidation races and compete for a second isolate memory budget. Serializing JSX or a live stream would retain render state and request-bound resources.
+
+The gateway supplies verified identity even when only the child is reusable. The same principal may reuse a nested loader. The enclosing HTTP response stays private. An epoch-independent manifest tag is derived after edge dispatch so a browser request and an SSR subframe share the same `ctx.props` key. See [[CACHE_STRATEGY]] and [example 15](../examples/15-component-cache.ts).

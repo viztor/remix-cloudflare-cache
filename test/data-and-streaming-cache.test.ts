@@ -41,6 +41,7 @@ import {
   createMockR2Bucket,
   createWaitUntilCollector,
 } from "../src/testing.ts";
+import { useClock } from "./clock.ts";
 
 async function readStreamText(
   stream: ReadableStream<Uint8Array>
@@ -229,6 +230,7 @@ test("cached() payload-aware policies bubble TTL/tags/noStore while surviving in
 });
 
 test("cachedFetch(..., { decidePolicy }) skips degraded responses with noStore() and bubbles dynamic TTL/tags on MISS and HIT", async () => {
+  const advance = useClock();
   resetFetchCache();
   resetTagManifest();
   const cacheApi = createMockCacheApi();
@@ -308,7 +310,8 @@ test("cachedFetch(..., { decidePolicy }) skips degraded responses with noStore()
   await wait.flush();
   assert.equal(calls, 2);
 
-  // 3. Second request -> HIT-L1, still bubbles dynamic 120s + fx:usd to outer route!
+  // 3. The L1 hit passes only whole remaining seconds and the original tag.
+  advance(1250);
   await runWithCacheContext(
     { sharedCache: cacheApi.cache, execCtx: wait.ctx, isolated: true },
     async () => {
@@ -325,7 +328,7 @@ test("cachedFetch(..., { decidePolicy }) skips degraded responses with noStore()
       );
       assert.equal(
         res.headers.get("cdn-cache-control"),
-        "public, max-age=120, stale-while-revalidate=300"
+        "public, max-age=118, stale-while-revalidate=300"
       );
       assert.equal(res.headers.get("cache-tag"), "fx:usd");
     }

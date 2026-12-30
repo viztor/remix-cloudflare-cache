@@ -29,6 +29,10 @@ import {
 } from "./static-assets.ts";
 
 export {
+  estimateCloudflareCost,
+  type CloudflareUsage,
+} from "./cloudflare-cost.ts";
+export {
   createCfCacheConfig,
   createWranglerCacheConfig,
   DEFAULT_API_CACHE_ENTRYPOINT,
@@ -60,6 +64,7 @@ export {
   DEFAULT_STATIC_FRAMES_PREFIX,
   prerenderStaticRoutes,
 } from "./prerender.ts";
+export type { DirectAssetsOptions } from "./direct-assets.ts";
 export type {
   PrerenderBudgetOptions,
   PrerenderFailure,

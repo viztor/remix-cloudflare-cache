@@ -20,17 +20,20 @@ import {
   runWithDetachedCacheObservations,
   scheduleBackground,
 } from "./context.ts";
+import { captureRefresh } from "./fence.ts";
 import {
   appendVaryHeader,
   forbidsStorage,
   parseCsvTokens,
   stripCdnCacheHeaders,
   toHeaderTag,
+  upstreamAge,
 } from "./http-utils.ts";
 import { boundCacheKeyLength } from "./keying.ts";
 import {
   canServeFallback,
   computeResponseContentHash,
+  corsMetadata,
   parseCsvTags,
   parseR2MetaNumber,
   type R2Fallback,
@@ -38,6 +41,8 @@ import {
   readResponseBytesBounded,
   resolveStoreR2Bucket,
   resolveStoreTagManifest,
+  responsePolicy,
+  restoreCorsHeaders,
   stampBypassNoStoreResponse,
   type StoreTagManifestInput,
   varyFingerprint,
@@ -48,6 +53,7 @@ import {
   evaluateIsolateTagStateSync,
   evaluateTagState,
   getFreshCacheTimestamp,
+  refreshDeadline,
   type TagManifestStore,
 } from "./tag-manifest.ts";
 import { DEFAULT_MAX_R2_BODY_BYTES } from "./types.ts";
@@ -61,7 +67,7 @@ import type {
   SharedCacheLike,
   SwrRevalidateDispatch,
 } from "./types.ts";
-import { createWorkersCacheApiStore } from "./workers-cache-api.ts";
+import { createGuardedCacheApiStore } from "./workers-cache-api.ts";
 
 const scopedRevalidatingKeys = new Set<string>();
 const scopedInFlight = new RequestFlights<Response>();
@@ -108,8 +114,8 @@ export type ScopedApiStoreOptions = {
    */
   skipR2TagCheck?: boolean;
   /**
-   * When `true` during a pre-expiry refresh (before `freshSec` elapses), skip
-   * `bucket.put()` if the recomputed `contentHash` matches the existing R2 object.
+   * On a forced render, compare with R2 and skip an identical write only
+   * if the previous entry's tags and TTL are still fresh after buffering.
    */
   skipWriteIfUnchangedWhenFresh?: boolean;
   /** Optional hook notified on every R2 write or content-hash revalidation outcome. */
@@ -219,7 +225,8 @@ async function writeR2ScopedObject(
     tagStore: TagManifestStore | false | null;
     previousHash?: string | null;
     reason?: "miss" | "ttl-swr" | "pre-expiry";
-    isStillFresh?: boolean;
+    freshUntil?: number;
+    current: () => boolean;
     skipWriteIfUnchangedWhenFresh?: boolean;
     maxBodyBytes?: number;
     onRevalidated?: (event: R2RevalidationEvent) => void | Promise<void>;
@@ -228,7 +235,7 @@ async function writeR2ScopedObject(
   try {
     const maxBytes = metaOpts?.maxBodyBytes ?? DEFAULT_MAX_R2_BODY_BYTES;
     const bodyBytes = await readResponseBytesBounded(response, maxBytes);
-    if (!bodyBytes) return null;
+    if (!bodyBytes || !metaOpts.current()) return null;
     if (
       metaOpts.tagStore &&
       evaluateIsolateTagStateSync(
@@ -246,6 +253,7 @@ async function writeR2ScopedObject(
     const variant = vary ? varyFingerprint(vary, metaOpts.request) : null;
     const etag = response.headers.get("etag");
     const nosniff = response.headers.get("x-content-type-options");
+    const cors = corsMetadata(response.headers);
     const contentHash = computeResponseContentHash(
       response.status,
       contentType,
@@ -257,6 +265,7 @@ async function writeR2ScopedObject(
         policy.freshSec,
         policy.staleSec,
         policy.staleIfErrorSec,
+        ...Object.entries(cors),
       ]),
       bodyBytes
     );
@@ -268,7 +277,7 @@ async function writeR2ScopedObject(
 
     if (
       !changed &&
-      metaOpts?.isStillFresh &&
+      Date.now() < (metaOpts.freshUntil ?? 0) &&
       metaOpts.skipWriteIfUnchangedWhenFresh
     ) {
       const event: R2RevalidationEvent = {
@@ -290,6 +299,7 @@ async function writeR2ScopedObject(
       status: String(response.status),
       contentType,
       contentHash,
+      ...cors,
       ...(tags.length > 0 ? { cacheTag: cacheTagStr } : {}),
     };
     if (etag) customMetadata.etag = etag;
@@ -337,6 +347,7 @@ function presentR2ScopedObject(
   if (meta.vary) headers.set("vary", meta.vary);
   appendVaryHeader(headers, "Cookie", "Authorization");
   if (meta.nosniff) headers.set("x-content-type-options", meta.nosniff);
+  restoreCorsHeaders(headers, meta);
   const freshSec = parseR2MetaNumber(meta, "freshSec") ?? 0;
   headers.set(
     "cache-control",
@@ -420,16 +431,7 @@ export async function serveScopedApiWithStore<TProps>(
   // ── PoP-local Cache API mode (zero R2 write cost, Cookie-Epoch / DO-Epoch RYOW, L1 singleflight) ─
   if (evaluated.storage === "scoped-cache-api") {
     const l2Enabled = options.l2 !== false;
-    const store = createWorkersCacheApiStore({
-      enabled: l2Enabled,
-      cacheName: options.cacheName ?? "remix-cache-scoped",
-      cache:
-        options.l2 === false
-          ? false
-          : typeof options.l2 === "object"
-            ? options.l2
-            : undefined,
-    });
+    const cacheName = options.cacheName ?? "remix-cache-scoped";
     const activeEpoch = options.epoch?.trim() || evaluated.scopeEpoch || "0";
     const epochSegment = activeEpoch !== "0" ? `:ep-${activeEpoch}` : "";
     const version = resolveConfiguredVersion("apiVersion", options.apiVersion);
@@ -446,7 +448,7 @@ export async function serveScopedApiWithStore<TProps>(
     ) {
       const key = JSON.stringify([
         cfg.cacheOrigin,
-        options.cacheName,
+        cacheName,
         cacheApiKey,
         adapterId(resolveSharedCache(options.l2)),
         adapterId(tagStore || null),
@@ -474,6 +476,18 @@ export async function serveScopedApiWithStore<TProps>(
     }
     const r2ForTags =
       options.skipR2TagCheck || !tagManifestEnabled ? null : resolvedBucket;
+    const current = captureRefresh(
+      `scoped:${adapterId(resolveSharedCache(options.l2))}:${cfg.cacheOrigin}:${cacheName}:${cacheApiKey}`,
+      method === "GET" && ctx?.isOnDemandRevalidate
+    );
+    const store = createGuardedCacheApiStore(
+      {
+        enabled: l2Enabled,
+        cacheName,
+        cache: typeof options.l2 === "object" ? options.l2 : undefined,
+      },
+      current
+    );
 
     const cached =
       !l2Enabled || ctx?.isOnDemandRevalidate
@@ -511,7 +525,8 @@ export async function serveScopedApiWithStore<TProps>(
                     r2: r2ForTags ?? false,
                   })
                 : "fresh";
-      if (tagState === "fresh") {
+      const checkedAgeSec = Math.max(ageSec, (Date.now() - cachedAt) / 1000);
+      if (tagState === "fresh" && checkedAgeSec < ttl) {
         const cleaned = new Response(cached.body, {
           status: cached.status,
           headers: new Headers(cached.headers),
@@ -519,13 +534,15 @@ export async function serveScopedApiWithStore<TProps>(
         const vary = cleaned.headers.get("x-cf-scoped-vary");
         if (vary) cleaned.headers.set("vary", vary);
         removeScopedMetadata(cleaned.headers);
+        if (!current())
+          return stampBypassNoStoreResponse(cleaned, method, storeHeader);
         return stampPrivateScopedResponse(
           cleaned,
           method,
           storeHeader,
           "R2-HIT",
           Math.min(ttl, evaluated.privateBrowserMaxAgeSec),
-          ageSec
+          checkedAgeSec
         );
       }
       void cached.body?.cancel();
@@ -535,10 +552,14 @@ export async function serveScopedApiWithStore<TProps>(
     const startedAt = getFreshCacheTimestamp(evaluated.tags, markerStore);
     const fresh = await execute();
 
-    const effective = clampEdgePolicyByCacheLife(evaluated.policy);
-    if (!(effective.freshSec > 0))
+    const effective = responsePolicy(
+      fresh.headers,
+      clampEdgePolicyByCacheLife(evaluated.policy)
+    );
+    if (!current() || !(effective.freshSec > 0))
       return stampBypassNoStoreResponse(fresh, method, storeHeader);
     if (l2Enabled && method === "GET" && isStorableScopedResponse(fresh)) {
+      const cachedAt = startedAt - upstreamAge(fresh.headers) * 1000;
       const mergedTags = [
         ...new Set([...evaluated.tags, ...getCollectedTags()]),
       ];
@@ -546,7 +567,7 @@ export async function serveScopedApiWithStore<TProps>(
         tagManifestEnabled &&
         evaluateIsolateTagStateSync(
           mergedTags,
-          startedAt,
+          cachedAt,
           undefined,
           markerStore
         ) !== "fresh"
@@ -582,7 +603,7 @@ export async function serveScopedApiWithStore<TProps>(
           return stampBypassNoStoreResponse(fresh, method, storeHeader);
         }
       }
-      stampedForCache.headers.set("x-cf-scoped-at", String(startedAt));
+      stampedForCache.headers.set("x-cf-scoped-at", String(cachedAt));
       stampedForCache.headers.set(
         "x-cf-scoped-ttl",
         String(effective.freshSec)
@@ -599,6 +620,8 @@ export async function serveScopedApiWithStore<TProps>(
         execCtx: options.execCtx,
       });
       removeScopedMetadata(stampedForCache.headers);
+      if (!current())
+        return stampBypassNoStoreResponse(stampedForCache, method, storeHeader);
       return stampPrivateScopedResponse(
         stampedForCache,
         method,
@@ -628,10 +651,31 @@ export async function serveScopedApiWithStore<TProps>(
     : null;
 
   const isOnDemand = getRequestCacheContext()?.isOnDemandRevalidate;
+  const current = captureRefresh(
+    `${adapterId(bucket)}:${r2Key}`,
+    !!r2Key && method === "GET" && isOnDemand
+  );
+  const present = (
+    object: R2ObjectLike,
+    status: "R2-HIT" | "R2-STALE" | "R2-STALE-ERROR",
+    ageSec: number
+  ) => {
+    const response = presentR2ScopedObject(
+      object,
+      method,
+      storeHeader,
+      status,
+      evaluated.privateBrowserMaxAgeSec,
+      ageSec
+    );
+    return current()
+      ? response
+      : stampBypassNoStoreResponse(response, method, storeHeader);
+  };
   let staleErrorCandidate: R2Fallback | null = null;
   let existingMetaForRevalidate: {
     contentHash: string | null;
-    isStillFresh: boolean;
+    freshUntil: number;
   } | null = null;
 
   if (
@@ -660,17 +704,23 @@ export async function serveScopedApiWithStore<TProps>(
       const sieSec =
         parseR2MetaNumber(meta, "staleIfErrorSec") ??
         evaluated.policy.staleIfErrorSec;
-      const ageSec = Math.max(0, (Date.now() - cachedAt) / 1000);
+      const entryTags = parseCsvTags(meta.cacheTag);
+      const allTags = [...new Set([...evaluated.tags, ...entryTags])];
 
       if (isOnDemand) {
+        void existing.body?.cancel();
         existingMetaForRevalidate = {
           contentHash: meta.contentHash ?? null,
-          isStillFresh: ageSec < freshSec,
+          freshUntil:
+            options.skipWriteIfUnchangedWhenFresh && meta.contentHash
+              ? await refreshDeadline(allTags, cachedAt, freshSec * 1000, {
+                  enabled: tagManifestEnabled,
+                  store: tagStore,
+                  useSnapshot,
+                })
+              : 0,
         };
-        void existing.body?.cancel();
       } else {
-        const entryTags = parseCsvTags(meta.cacheTag);
-        const allTags = [...new Set([...evaluated.tags, ...entryTags])];
         const tagState = !tagManifestEnabled
           ? "fresh"
           : hasPendingRevalidatedTag(allTags)
@@ -682,20 +732,18 @@ export async function serveScopedApiWithStore<TProps>(
                 r2: bucket,
               });
 
+        const ageSec = Math.max(0, (Date.now() - cachedAt) / 1000);
         if (tagState === "fresh" && ageSec < freshSec) {
-          return presentR2ScopedObject(
-            existing,
-            method,
-            storeHeader,
-            "R2-HIT",
-            evaluated.privateBrowserMaxAgeSec,
-            ageSec
-          );
+          return present(existing, "R2-HIT", ageSec);
         }
 
         if (tagState !== "expired" && ageSec < freshSec + staleSec) {
           const lock = `${adapterId(bucket)}:${r2Key}`;
-          if (method === "GET" && !scopedRevalidatingKeys.has(lock)) {
+          if (
+            method === "GET" &&
+            current() &&
+            !scopedRevalidatingKeys.has(lock)
+          ) {
             scopedRevalidatingKeys.add(lock);
             const startedAt = getFreshCacheTimestamp(
               allTags,
@@ -717,8 +765,9 @@ export async function serveScopedApiWithStore<TProps>(
               : runWithDetachedCacheObservations(async () => {
                   try {
                     const rendered = await execute();
-                    const effective = clampEdgePolicyByCacheLife(
-                      evaluated.policy
+                    const effective = responsePolicy(
+                      rendered.headers,
+                      clampEdgePolicyByCacheLife(evaluated.policy)
                     );
                     if (
                       effective.freshSec > 0 &&
@@ -735,11 +784,12 @@ export async function serveScopedApiWithStore<TProps>(
                         mergedTags,
                         {
                           previousHash,
+                          current,
                           request,
-                          cachedAtMs: startedAt,
+                          cachedAtMs:
+                            startedAt - upstreamAge(rendered.headers) * 1000,
                           tagStore,
                           reason: "ttl-swr",
-                          isStillFresh: false,
                           maxBodyBytes: options.maxBodyBytes,
                           onRevalidated: options.onRevalidated,
                         }
@@ -753,14 +803,7 @@ export async function serveScopedApiWithStore<TProps>(
                 });
             scheduleBackground(refresh, options.execCtx);
           }
-          return presentR2ScopedObject(
-            existing,
-            method,
-            storeHeader,
-            "R2-STALE",
-            evaluated.privateBrowserMaxAgeSec,
-            ageSec
-          );
+          return present(existing, "R2-STALE", ageSec);
         }
 
         if (
@@ -794,12 +837,9 @@ export async function serveScopedApiWithStore<TProps>(
       staleErrorCandidate &&
       canServeFallback(staleErrorCandidate, tagStore)
     ) {
-      return presentR2ScopedObject(
+      return present(
         staleErrorCandidate.object,
-        method,
-        storeHeader,
         "R2-STALE-ERROR",
-        evaluated.privateBrowserMaxAgeSec,
         staleErrorCandidate.ageSec
       );
     }
@@ -812,12 +852,9 @@ export async function serveScopedApiWithStore<TProps>(
     canServeFallback(staleErrorCandidate, tagStore)
   ) {
     void rendered.body?.cancel();
-    return presentR2ScopedObject(
+    return present(
       staleErrorCandidate.object,
-      method,
-      storeHeader,
       "R2-STALE-ERROR",
-      evaluated.privateBrowserMaxAgeSec,
       staleErrorCandidate.ageSec
     );
   }
@@ -826,8 +863,11 @@ export async function serveScopedApiWithStore<TProps>(
     void staleErrorCandidate.object.body?.cancel();
   }
 
-  const effective = clampEdgePolicyByCacheLife(evaluated.policy);
-  if (!(effective.freshSec > 0))
+  const effective = responsePolicy(
+    rendered.headers,
+    clampEdgePolicyByCacheLife(evaluated.policy)
+  );
+  if (!current() || !(effective.freshSec > 0))
     return stampBypassNoStoreResponse(rendered, method, storeHeader);
   if (
     bucket &&
@@ -839,12 +879,13 @@ export async function serveScopedApiWithStore<TProps>(
     const forStorage = rendered.clone();
     scheduleBackground(
       writeR2ScopedObject(bucket, r2Key, forStorage, effective, mergedTags, {
+        current,
         previousHash: existingMetaForRevalidate?.contentHash ?? null,
         request,
-        cachedAtMs: startedAt,
+        cachedAtMs: startedAt - upstreamAge(rendered.headers) * 1000,
         tagStore,
         reason: existingMetaForRevalidate ? "pre-expiry" : "miss",
-        isStillFresh: existingMetaForRevalidate?.isStillFresh ?? false,
+        freshUntil: existingMetaForRevalidate?.freshUntil,
         skipWriteIfUnchangedWhenFresh: options.skipWriteIfUnchangedWhenFresh,
         maxBodyBytes: options.maxBodyBytes,
         onRevalidated: options.onRevalidated,

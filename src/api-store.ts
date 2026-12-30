@@ -26,6 +26,7 @@ import {
   runWithDetachedCacheObservations,
   scheduleBackground,
 } from "./context.ts";
+import { captureRefresh } from "./fence.ts";
 import {
   appendVaryHeader,
   forbidsStorage,
@@ -39,10 +40,12 @@ import {
   allowsPublicPolicy,
   applyPublicPolicy,
   canServeFallback,
+  commitR2PublicObject,
+  invalidatedDuringRender,
   isPubliclyStorableResponse,
   parseCsvTags,
   parseR2MetaNumber,
-  presentR2PublicObject,
+  publicR2Presenter,
   type R2Fallback,
   readR2Variant,
   resolveStoreR2Bucket,
@@ -50,9 +53,12 @@ import {
   stampBypassNoStoreResponse,
   type StoreTagManifestInput,
   withStoreHeader,
-  writeR2PublicObject,
 } from "./r2-store-utils.ts";
-import { evaluateTagState, getFreshCacheTimestamp } from "./tag-manifest.ts";
+import {
+  evaluateTagState,
+  getFreshCacheTimestamp,
+  refreshDeadline,
+} from "./tag-manifest.ts";
 import type {
   ApiCacheMode,
   EdgePolicy,
@@ -103,10 +109,8 @@ export type ApiStoreOptions = {
   /** Clamp `EdgePolicy` down to shortest nested `cacheLife()` / `cachedLoader()` (minimum-wins). Defaults to `true`. */
   propagateCacheLife?: boolean;
   /**
-   * When `true` during a pre-expiry refresh (`isOnDemandRevalidate` while
-   * `ageSec < freshSec`), skip `bucket.put()` if the recomputed `contentHash`
-   * matches the existing R2 object. TTL-expired SWR refreshes ALWAYS renew
-   * `cachedAt` in R2 to prevent cross-PoP origin storms.
+   * On a forced render, compare with R2 and skip an identical write only
+   * if the previous entry's tags and TTL are still fresh after buffering.
    */
   skipWriteIfUnchangedWhenFresh?: boolean;
   /** Optional hook notified on every R2 write or content-hash revalidation outcome. */
@@ -216,7 +220,6 @@ function finalizeApiResponse(
     };
   }
 
-  applyPublicPolicy(headers, policy, tightened);
   const implicitTags = options.implicitPathTags
     ? buildImplicitPathTags(
         pathname,
@@ -229,6 +232,7 @@ function finalizeApiResponse(
     ...getCollectedTags(),
   ]);
   if (mergedTags) headers.set("cache-tag", mergedTags);
+  applyPublicPolicy(headers, policy, tightened);
 
   return {
     response: new Response(response.body, {
@@ -271,36 +275,37 @@ export async function serveApiWithStore(
     return withStoreHeader(res, method, storeHeader, "BYPASS");
   }
 
-  if (options.mode === "edge-only") {
-    const { response: res } = finalizeApiResponse(
-      await execute(),
-      url.pathname,
-      options
-    );
-    return withStoreHeader(res, method, storeHeader, "BYPASS");
-  }
-
-  // ── mode === "edge-and-r2": Durable R2 api/<apiVersion>/<key> ────────────
+  // Both modes check for local invalidations before returning edge headers.
   const bucket = resolveStoreR2Bucket(options.storage, options.bucket);
   const {
     enabled: tagManifestEnabled,
     store: customTagStore,
     useSnapshot,
   } = resolveStoreTagManifest(options.tagManifest);
-  const r2Key = bucket
-    ? buildR2ApiKey(
-        options.cacheKey,
-        options.version ?? options.apiVersion,
-        options.routeId
-      )
-    : null;
+  const key = buildR2ApiKey(
+    options.cacheKey,
+    options.version ?? options.apiVersion,
+    options.routeId
+  );
+  const r2Key = bucket && options.mode === "edge-and-r2" ? key : null;
 
   const tagStore = tagManifestEnabled ? (customTagStore ?? bucket) : false;
   const isOnDemand = getRequestCacheContext()?.isOnDemandRevalidate;
+  const current = captureRefresh(
+    `${adapterId(bucket)}:${key}`,
+    method === "GET" && isOnDemand
+  );
+  const present = publicR2Presenter(
+    method,
+    storeHeader,
+    API_DEFAULT_CONTENT_TYPE,
+    tagStore,
+    current
+  );
   let staleErrorCandidate: R2Fallback | null = null;
   let existingMetaForRevalidate: {
     contentHash: string | null;
-    isStillFresh: boolean;
+    freshUntil: number;
   } | null = null;
 
   if (
@@ -324,16 +329,22 @@ export async function serveApiWithStore(
       const freshSec = parseR2MetaNumber(meta, "freshSec") ?? 3_600;
       const staleSec = parseR2MetaNumber(meta, "staleSec") ?? 86_400;
       const staleIfErrorSec = parseR2MetaNumber(meta, "staleIfErrorSec") ?? 0;
-      const ageSec = Math.max(0, (Date.now() - cachedAt) / 1000);
+      const entryTags = parseCsvTags(meta.cacheTag);
 
       if (isOnDemand) {
+        void existing.body?.cancel();
         existingMetaForRevalidate = {
           contentHash: meta.contentHash ?? null,
-          isStillFresh: ageSec < freshSec,
+          freshUntil:
+            options.skipWriteIfUnchangedWhenFresh && meta.contentHash
+              ? await refreshDeadline(entryTags, cachedAt, freshSec * 1000, {
+                  enabled: tagManifestEnabled,
+                  store: tagStore,
+                  useSnapshot,
+                })
+              : 0,
         };
-        void existing.body?.cancel();
       } else {
-        const entryTags = parseCsvTags(meta.cacheTag);
         const tagState = !tagManifestEnabled
           ? "fresh"
           : hasPendingRevalidatedTag(entryTags)
@@ -345,19 +356,14 @@ export async function serveApiWithStore(
                 r2: bucket,
               });
 
+        const ageSec = Math.max(0, (Date.now() - cachedAt) / 1000);
         if (tagState === "fresh" && ageSec < freshSec) {
-          return presentR2PublicObject(existing, {
-            requestMethod: method,
-            headerName: storeHeader,
-            storeStatus: "R2-HIT",
-            ageSec,
-            defaultContentType: API_DEFAULT_CONTENT_TYPE,
-          });
+          return present(existing, "R2-HIT", ageSec);
         }
 
         if (tagState !== "expired" && ageSec < freshSec + staleSec) {
           const lock = `${adapterId(bucket)}:${r2Key}`;
-          if (method === "GET" && !revalidatingApiKeys.has(lock)) {
+          if (method === "GET" && current() && !revalidatingApiKeys.has(lock)) {
             revalidatingApiKeys.add(lock);
             const startedAt = getFreshCacheTimestamp(
               entryTags,
@@ -385,20 +391,20 @@ export async function serveApiWithStore(
                         options
                       );
                     if (isPubliclyStorableResponse(rendered)) {
-                      await writeR2PublicObject(
+                      await commitR2PublicObject(
                         bucket,
                         r2Key,
                         rendered,
                         effectivePolicy,
                         {
                           defaultContentType: API_DEFAULT_CONTENT_TYPE,
+                          current,
                           cachedAtMs: startedAt,
                           request,
                           tagStore,
                           preserveApiHeaders: true,
                           previousHash,
                           reason: "ttl-swr",
-                          isStillFresh: false,
                           maxBodyBytes: options.maxBodyBytes,
                           onRevalidated: options.onRevalidated,
                         }
@@ -412,14 +418,7 @@ export async function serveApiWithStore(
                 });
             scheduleBackground(refresh, options.execCtx);
           }
-          return presentR2PublicObject(existing, {
-            requestMethod: method,
-            headerName: storeHeader,
-            storeStatus: "R2-STALE",
-            tagStore: customTagStore ?? bucket,
-            ageSec,
-            defaultContentType: API_DEFAULT_CONTENT_TYPE,
-          });
+          return present(existing, "R2-STALE", ageSec);
         }
 
         if (
@@ -453,14 +452,11 @@ export async function serveApiWithStore(
       staleErrorCandidate &&
       canServeFallback(staleErrorCandidate, tagStore)
     ) {
-      return presentR2PublicObject(staleErrorCandidate.object, {
-        requestMethod: method,
-        headerName: storeHeader,
-        storeStatus: "R2-STALE-ERROR",
-        tagStore: customTagStore ?? bucket,
-        ageSec: staleErrorCandidate.ageSec,
-        defaultContentType: API_DEFAULT_CONTENT_TYPE,
-      });
+      return present(
+        staleErrorCandidate.object,
+        "R2-STALE-ERROR",
+        staleErrorCandidate.ageSec
+      );
     }
     throw error;
   }
@@ -471,19 +467,22 @@ export async function serveApiWithStore(
     canServeFallback(staleErrorCandidate, tagStore)
   ) {
     void rendered.body?.cancel();
-    return presentR2PublicObject(staleErrorCandidate.object, {
-      requestMethod: method,
-      headerName: storeHeader,
-      storeStatus: "R2-STALE-ERROR",
-      tagStore: customTagStore ?? bucket,
-      ageSec: staleErrorCandidate.ageSec,
-      defaultContentType: API_DEFAULT_CONTENT_TYPE,
-    });
+    return present(
+      staleErrorCandidate.object,
+      "R2-STALE-ERROR",
+      staleErrorCandidate.ageSec
+    );
   }
 
   if (staleErrorCandidate && rendered.status < 500) {
     void staleErrorCandidate.object.body?.cancel();
   }
+
+  if (
+    !current() ||
+    invalidatedDuringRender(rendered.headers, renderStartedAt, tagStore)
+  )
+    return stampBypassNoStoreResponse(rendered, method, storeHeader);
 
   if (
     bucket &&
@@ -493,7 +492,8 @@ export async function serveApiWithStore(
   ) {
     const forStorage = rendered.clone();
     scheduleBackground(
-      writeR2PublicObject(bucket, r2Key, forStorage, effectivePolicy, {
+      commitR2PublicObject(bucket, r2Key, forStorage, effectivePolicy, {
+        current,
         defaultContentType: API_DEFAULT_CONTENT_TYPE,
         cachedAtMs: renderStartedAt,
         request,
@@ -501,7 +501,7 @@ export async function serveApiWithStore(
         preserveApiHeaders: true,
         previousHash: existingMetaForRevalidate?.contentHash ?? null,
         reason: existingMetaForRevalidate ? "pre-expiry" : "miss",
-        isStillFresh: existingMetaForRevalidate?.isStillFresh ?? false,
+        freshUntil: existingMetaForRevalidate?.freshUntil,
         skipWriteIfUnchangedWhenFresh: options.skipWriteIfUnchangedWhenFresh,
         maxBodyBytes: options.maxBodyBytes,
         onRevalidated: options.onRevalidated,

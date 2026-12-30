@@ -14,12 +14,17 @@
  */
 
 import { buildR2ApiKey, serveApiWithStore } from "./api-store.ts";
+import {
+  resolveDefaultCacheEnv,
+  resolveDefaultVersionId,
+} from "./cache-version.ts";
 import { DEFAULT_EDGE_CACHE_ENTRYPOINT } from "./cloudflare-config.ts";
 import {
   createCloudflareEntrypoints,
   createEntrypointResolvers,
   readInternalEdgeCohort,
   readInternalEdgeEnv,
+  readInternalEdgeLane,
   readInternalEdgeTarget,
   readInternalVerifiedScope,
   stripInternalEntrypointProps,
@@ -30,11 +35,17 @@ import type {
 } from "./cloudflare-entrypoints.ts";
 import {
   getRequestCacheContext,
+  getRotatedEpoch,
+  isOriginBypassRequest,
   markOriginBypassRequest,
+  noStore,
   runWithCacheContext,
   type TagManifestRuntimeOptions,
 } from "./context.ts";
-import { createEdgeFrameResolver } from "./frame-resolver.ts";
+import {
+  createEdgeFrameResolver,
+  createRouterFrameResolver,
+} from "./frame-resolver.ts";
 import type {
   EdgeFramePolicy,
   RemixResolveFrameFn,
@@ -47,15 +58,20 @@ import {
   stampPrivateNoStore,
 } from "./gateway.ts";
 import { buildR2HtmlKey, serveHtmlWithStore } from "./html-store.ts";
+import { forbidsStorage } from "./http-utils.ts";
 import type { I18nRouter } from "./i18n.ts";
 import {
   resolveIsolateCache,
   type IsolateCacheInput,
   type IsolateCacheOptions,
 } from "./isolate-cache.ts";
+import { hashScopeIdentifier } from "./keying.ts";
 import { isL1CacheAdapter, type L1CacheAdapter } from "./l1-lru.ts";
 import { DEFAULT_PRERENDER_PREFIX } from "./prerender-paths.ts";
-import { createRemixCacheMiddleware } from "./remix-middleware.ts";
+import {
+  createRemixCacheMiddleware,
+  isRemixFrameRequest,
+} from "./remix-middleware.ts";
 import type {
   RemixCacheMiddleware,
   RemixCacheMiddlewareOptions,
@@ -68,11 +84,13 @@ import type {
   EvaluatedCacheRule,
 } from "./rules.ts";
 import { buildR2ScopedKey, serveScopedApiWithStore } from "./scoped-store.ts";
+import type { StaticDeliveryOptions } from "./static-delivery.ts";
 import type {
   AssetFetcherLike,
   CacheRuntimeConfig,
   EdgeInvalidatorMap,
   ExecutionContextLike,
+  PrerenderStrategy,
   R2BucketLike,
 } from "./types.ts";
 
@@ -84,7 +102,7 @@ export type CloudflareRemixAppOptions<
   TEnv,
   TProps extends Record<string, string> = Record<string, string>,
 > = {
-  /** Master kill-switch (`false` disables gateway L1, `EdgeCache`, static prerender assets, R2 stores, and tag-manifest I/O). Defaults to `true`. */
+  /** Master kill-switch (`false` disables gateway L1, `EdgeCache`, prerender, response and value caches, and tag-manifest I/O). Defaults to `true`. */
   enabled?: boolean;
   /** Cache namespace, L2 origin, and schema versions. */
   config?: CacheRuntimeConfig;
@@ -103,6 +121,8 @@ export type CloudflareRemixAppOptions<
   edgeCache?: boolean;
   /** Enable/disable Tier 1 `/__prerender` `env.ASSETS` static snapshot serving (`false` skips static snapshot reads). Defaults to `true`. */
   staticAssets?: boolean;
+  /** Share the exact build inventory with prerender-and-r2 rules and reserve asset-only directories. */
+  staticDelivery?: StaticDeliveryOptions;
   /** Enable/disable Tier 2 durable R2 HTML, API, and Scoped stores (`false` skips R2 reads & writes). Defaults to `true`. */
   r2?: boolean;
   /** Enable/disable O(1) tag-manifest evaluation and `_snapshot/manifest.json` compaction (`false` skips tag-manifest I/O). Defaults to `true`. */
@@ -157,10 +177,14 @@ export type CloudflareRemixAppOptions<
   variantPathFor?: (props: TProps) => string;
   /** Internal static asset prerender prefix. Defaults to `"/__prerender"`. */
   prerenderPrefix?: string;
+  /** Default for `prerender-and-r2` HTML rules. `"immutable"` (default) checks assets first; `"swr"` prefers R2 and ages the snapshot using the route policy. */
+  prerenderStrategy?: PrerenderStrategy;
+  /** Fixed build timestamp (Unix ms) for SWR snapshots. Defaults to asset Last-Modified, then CF_VERSION_METADATA.timestamp. */
+  prerenderedAtMs?: number;
   /**
    * Optional async epoch resolver for multi-user `scope: "tenant"` caches
    * (e.g. reading a 1–2ms tenant epoch integer from a lightweight SQLite
-   * Durable Object).
+   * Durable Object). A same-request rotation supersedes this lookup.
    */
   resolveScopedEpoch?: (
     evaluated: EvaluatedCacheRule<TProps>,
@@ -368,6 +392,20 @@ export function createCloudflareRemixApp<
       : baseReq;
   };
 
+  // Derive the stable manifest tag after dispatch: changing ctx.props would
+  // split SSR frame and browser cache keys for the very same request.
+  const readEdgeScope = (source: unknown, env: TEnv) => {
+    const identity = readInternalVerifiedScope(source);
+    const secret = options.ruleOptions?.scopeHashSecret;
+    if (!identity || !secret) return identity;
+    const key = hashScopeIdentifier(
+      identity.scope,
+      identity.id,
+      typeof secret === "function" ? secret(env) : secret
+    );
+    return { ...identity, scopeTag: `scope:${key}` };
+  };
+
   const handleHtml = async (
     request: Request,
     env: TEnv,
@@ -375,18 +413,22 @@ export function createCloudflareRemixApp<
     rawProps?: Partial<TProps>
   ): Promise<Response> => {
     const rawCtxProps = (ctx as { props?: unknown } | undefined)?.props;
-    const internalSource =
-      rawCtxProps && typeof rawCtxProps === "object" ? rawCtxProps : rawProps;
+    // A gateway invocation can have its own empty ctx.props. In-place calls
+    // carry the evaluated lane and verified identity in the explicit props.
+    const internalSource = readInternalEdgeLane(rawProps)
+      ? rawProps
+      : (rawCtxProps ?? rawProps);
     const props = options.resolveProps(
       request,
       env,
-      rawCtxProps ? rawProps : stripInternalEntrypointProps<TProps>(rawProps)
+      stripInternalEntrypointProps<TProps>(rawProps)
     );
     const cohort = readInternalEdgeCohort(internalSource);
-    const verifiedScope = readInternalVerifiedScope(internalSource);
+    const verifiedScope = readEdgeScope(internalSource, env);
     const cacheEnv =
       readInternalEdgeEnv(internalSource) ??
-      (options.getCacheEnv?.(env)?.trim() || undefined);
+      ((options.getCacheEnv ?? resolveDefaultCacheEnv)(env)?.trim() ||
+        undefined);
     const frameTarget =
       readInternalEdgeTarget(internalSource) ?? readRemixFrameTarget(request);
     const evaluated = rules.evaluate(request, env, props, {
@@ -397,7 +439,8 @@ export function createCloudflareRemixApp<
     const assets = staticAssetsEnabled
       ? (options.getAssets?.(env) ?? null)
       : null;
-    const versionId = options.getVersionId?.(env) ?? null;
+    const versionId =
+      options.getVersionId?.(env) ?? resolveDefaultVersionId(env);
     const variantPath = options.variantPathFor
       ? options.variantPathFor(props)
       : Object.values(props).filter(Boolean).join("/") || "default";
@@ -433,6 +476,7 @@ export function createCloudflareRemixApp<
           r2: false,
           sharedCache: false,
           tagManifest: false,
+          valueCacheDisabled: true,
           config: options.config,
           verifiedScope,
           isolated: true,
@@ -456,6 +500,8 @@ export function createCloudflareRemixApp<
         r2: bucket,
         tagManifest: effectiveTagManifest,
         edgeInvalidators: resolveEdgeInvalidators(ctx),
+        isOnDemandRevalidate: getRequestCacheContext()?.isOnDemandRevalidate,
+        buildVersion: versionId,
         config: { ...options.config, ...(cacheEnv ? { cacheEnv } : {}) },
         verifiedScope,
         isolated: true,
@@ -467,9 +513,14 @@ export function createCloudflareRemixApp<
             cacheKey: htmlStoreKey,
             variantPath,
             prerenderPrefix,
+            staticDelivery: options.staticDelivery,
+            prerenderStrategy:
+              evaluated.prerenderStrategy ?? options.prerenderStrategy,
+            prerenderedAtMs: options.prerenderedAtMs,
             isPrerenderEligible: () =>
               !verifiedScope &&
               !cohort &&
+              rep === "html" &&
               !frameTarget &&
               evaluated.storage === "prerender-and-r2",
             isR2Eligible: () =>
@@ -508,18 +559,20 @@ export function createCloudflareRemixApp<
     rawProps?: Partial<TProps>
   ): Promise<Response> => {
     const rawCtxProps = (ctx as { props?: unknown } | undefined)?.props;
-    const internalSource =
-      rawCtxProps && typeof rawCtxProps === "object" ? rawCtxProps : rawProps;
+    const internalSource = readInternalEdgeLane(rawProps)
+      ? rawProps
+      : (rawCtxProps ?? rawProps);
     const props = options.resolveProps(
       request,
       env,
-      rawCtxProps ? rawProps : stripInternalEntrypointProps<TProps>(rawProps)
+      stripInternalEntrypointProps<TProps>(rawProps)
     );
     const cohort = readInternalEdgeCohort(internalSource);
-    const verifiedScope = readInternalVerifiedScope(internalSource);
+    const verifiedScope = readEdgeScope(internalSource, env);
     const cacheEnv =
       readInternalEdgeEnv(internalSource) ??
-      (options.getCacheEnv?.(env)?.trim() || undefined);
+      ((options.getCacheEnv ?? resolveDefaultCacheEnv)(env)?.trim() ||
+        undefined);
     const evaluated = rules.evaluate(request, env, props, {
       preverifiedCohort: cohort,
       preverifiedScope: verifiedScope,
@@ -562,6 +615,7 @@ export function createCloudflareRemixApp<
           r2: false,
           sharedCache: false,
           tagManifest: false,
+          valueCacheDisabled: true,
           config: options.config,
           verifiedScope,
           isolated: true,
@@ -583,6 +637,8 @@ export function createCloudflareRemixApp<
         r2: bucket,
         tagManifest: effectiveTagManifest,
         edgeInvalidators: resolveEdgeInvalidators(ctx),
+        buildVersion:
+          options.getVersionId?.(env) ?? resolveDefaultVersionId(env),
         config: { ...options.config, ...(cacheEnv ? { cacheEnv } : {}) },
         verifiedScope,
         isolated: true,
@@ -630,12 +686,22 @@ export function createCloudflareRemixApp<
           | null
           | undefined);
 
+  // A frame enters with its live fallback. After early responses, classification
+  // hands the private handler either that fallback or the exact verified rule.
+  // Use Request identity, never a client-controlled header, for this handoff.
+  type LiveFrame = () => Promise<Response> | Response;
+  const privateDispatch = new WeakMap<
+    Request,
+    LiveFrame | { evaluated: EvaluatedCacheRule<TProps>; rotated: boolean }
+  >();
   const gatewayFetch = createCloudflareRemixGateway<TEnv, TProps>({
     enabled: appEnabled,
     edgeCache: edgeCacheEnabled,
     tagManifest: effectiveTagManifest,
     config: options.config,
     prerenderPrefix,
+    staticDelivery: options.staticDelivery,
+    getAssets: staticAssetsEnabled ? options.getAssets : undefined,
     varyByUnnamedFrame: options.varyByUnnamedFrame,
     isolateCache: isolateCacheOptions,
     earlyResponse: async (request, env) => {
@@ -649,9 +715,48 @@ export function createCloudflareRemixApp<
       return null;
     },
     classify(request, env) {
-      const props = options.resolveProps(request, env);
-      const evaluated = rules.evaluate(request, env, props);
-      return rules.toGatewayDecision(evaluated);
+      const evaluated = rules.evaluate(
+        request,
+        env,
+        options.resolveProps(request, env)
+      );
+      if (typeof privateDispatch.get(request) === "function") {
+        if (
+          evaluated.kind === "private" ||
+          evaluated.kind === "api" ||
+          (evaluated.missingUserEpoch && evaluated.storage === "scoped-edge")
+        ) {
+          noStore();
+          return { kind: "private" };
+        }
+        if (
+          evaluated.scope !== "public" &&
+          evaluated.scope !== "public-ignore-auth"
+        )
+          noStore();
+      }
+      const decision = rules.toGatewayDecision(evaluated);
+      if (decision.kind === "private") {
+        // Capture this before the gateway isolates the child. The evaluated
+        // epoch already includes the action's rotation, so skip a stale read.
+        const { scope, scopeIdentity } = evaluated;
+        const rotated = Boolean(
+          options.resolveScopedEpoch &&
+          scopeIdentity &&
+          (scope === "user" || scope === "tenant") &&
+          getRotatedEpoch(scope, scopeIdentity.id)
+        );
+        privateDispatch.set(request, { evaluated, rotated });
+      }
+      // A build inventory never changes an edge-only or R2-only rule.
+      if (
+        options.staticDelivery?.prerenderPaths &&
+        decision.kind === "html" &&
+        evaluated.storage !== "prerender-and-r2"
+      ) {
+        decision.edgeCache ??= true;
+      }
+      return decision;
     },
     resolveHtmlEntrypoint: resolvers.resolveHtmlEntrypoint,
     resolveApiEntrypoint: resolvers.resolveApiEntrypoint,
@@ -664,8 +769,16 @@ export function createCloudflareRemixApp<
     fallbackApi: (request, props, env, ctx) =>
       handleApi(request, env, ctx, props),
     handlePrivate: async (request, env, ctx) => {
-      const props = options.resolveProps(request, env);
-      const evaluated = rules.evaluate(request, env, props);
+      const dispatch = privateDispatch.get(request);
+      privateDispatch.delete(request);
+      if (!dispatch) throw new Error("Missing private routing decision");
+      if (typeof dispatch === "function") {
+        // The private gateway establishes an isolated context so unverified
+        // frames cannot borrow the outer document's identity or memoized data.
+        markOriginBypassRequest(request);
+        return dispatch();
+      }
+      const { evaluated, rotated } = dispatch;
       const isScoped =
         (evaluated.scope === "user" ||
           evaluated.scope === "tenant" ||
@@ -683,17 +796,19 @@ export function createCloudflareRemixApp<
             options.apiRouter ??
             options.privateRouter ??
             options.htmlRouter)
-          : (options.frameRouter ?? options.htmlRouter ?? options.privateRouter)
+          : evaluated.kind === "frame"
+            ? (options.frameRouter ?? options.htmlRouter)
+            : options.htmlRouter
         : evaluated.kind === "frame"
           ? (options.frameRouter ?? options.privateRouter ?? options.htmlRouter)
-          : isScoped
+          : evaluated.kind === "api"
             ? (options.privateRouter ??
               options.dataRouter ??
               options.apiRouter ??
               options.htmlRouter)
             : (options.privateRouter ?? options.htmlRouter);
 
-      if (isScopedEdgeBypass && evaluated.scopeIdentity) {
+      if (evaluated.missingUserEpoch && evaluated.scopeIdentity) {
         const res = await runWithCacheContext(
           {
             verifiedScope: {
@@ -714,47 +829,93 @@ export function createCloudflareRemixApp<
             return Promise.resolve(router.fetch(prepared));
           }
         );
-        return withFrameNoIndex(res, evaluated.kind === "frame");
+        return stampPrivateNoStore(
+          withFrameNoIndex(res, evaluated.kind === "frame")
+        );
       }
 
-      if (
-        isScoped &&
-        evaluated.storage !== "scoped-edge" &&
-        !evaluated.missingUserEpoch
-      ) {
-        const dynamicEpoch = options.resolveScopedEpoch
-          ? await options.resolveScopedEpoch(evaluated, request, env)
-          : undefined;
+      if (isScoped && evaluated.storage !== "scoped-edge") {
+        const dynamicEpoch =
+          !rotated && options.resolveScopedEpoch
+            ? await options.resolveScopedEpoch(evaluated, request, env)
+            : undefined;
         const scopedBucket = r2Enabled
           ? (options.getBucket?.(env) ?? null)
           : false;
-        const res = await serveScopedApiWithStore(
-          request,
-          evaluated,
-          {
-            bucket: scopedBucket,
-            storage: scopedBucket,
-            tagManifest: effectiveTagManifest,
-            execCtx: ctx,
-            epoch: dynamicEpoch ?? undefined,
-          },
-          () => {
-            const prepared = markOriginBypassRequest(
-              prepareForRouter(request, evaluated, env)
-            );
-            return Promise.resolve(router.fetch(prepared));
-          }
-        );
+        const serve = () =>
+          serveScopedApiWithStore(
+            request,
+            evaluated,
+            {
+              enabled: appEnabled,
+              bucket: scopedBucket,
+              storage: scopedBucket,
+              tagManifest: effectiveTagManifest,
+              execCtx: ctx,
+              epoch: dynamicEpoch ?? undefined,
+            },
+            () => {
+              const prepared = markOriginBypassRequest(
+                prepareForRouter(request, evaluated, env)
+              );
+              return Promise.resolve(router.fetch(prepared));
+            }
+          );
+        // Even when the whole response is private, verified components may
+        // reuse their own values. Bind around the store so it observes any
+        // noStore() from a child before deciding whether to write the page.
+        const res =
+          evaluated.scopeIdentity &&
+          (evaluated.scope === "user" || evaluated.scope === "tenant")
+            ? await runWithCacheContext(
+                {
+                  verifiedScope: {
+                    scope: evaluated.scope,
+                    id: evaluated.scopeIdentity.id,
+                    scopeKey: evaluated.scopeKey,
+                    scopeTag: `scope:${evaluated.scopeKey}`,
+                    ...(evaluated.scopeEdgeTag
+                      ? { edgeTag: evaluated.scopeEdgeTag }
+                      : {}),
+                    epoch: dynamicEpoch?.trim() || evaluated.scopeEpoch,
+                  },
+                },
+                serve
+              )
+            : await serve();
         return withFrameNoIndex(res, evaluated.kind === "frame");
       }
 
-      const res = await Promise.resolve(
-        router.fetch(prepareForRouter(request, evaluated, env))
-      );
+      const prepared = prepareForRouter(request, evaluated, env);
+      // A browser frame that failed verification is already a live origin
+      // request. Middleware must not give the same session a second decision.
+      if (request.method === "GET" && isRemixFrameRequest(request)) {
+        markOriginBypassRequest(prepared);
+      }
+      const res = await router.fetch(prepared);
       return withFrameNoIndex(res, evaluated.kind === "frame");
     },
     onError: options.onError,
   });
+
+  // Remix render() sends a fresh Request through router.fetch(), while an
+  // explicit resolveFrame receives a URL. Both must use the child's own
+  // credentials, target and policy, including on in-place and local paths.
+  const dispatchFrame = async (
+    req: Request,
+    env: TEnv,
+    ctx: ExecutionContextLike,
+    live: LiveFrame
+  ): Promise<Response> => {
+    privateDispatch.set(req, live);
+    try {
+      const res = await gatewayFetch(req, env, ctx);
+      if (!res.ok || forbidsStorage(res.headers)) noStore();
+      return res;
+    } finally {
+      privateDispatch.delete(req);
+    }
+  };
 
   return {
     rules,
@@ -783,99 +944,112 @@ export function createCloudflareRemixApp<
         ? explicitFrameOptions
         : (envOrOptions as AppFrameResolverOptions<TEnv> | undefined);
       const frameTargetRouter = options.frameRouter ?? options.htmlRouter;
+      if (!frameOptions?.classifyFrame) {
+        return createRouterFrameResolver(
+          parentRequest,
+          (req) =>
+            dispatchFrame(req, env, ctx, () => frameTargetRouter.fetch(req)),
+          frameOptions?.streamBody
+        );
+      }
       return createEdgeFrameResolver<TEnv, TProps>({
         parentRequest,
         env,
-        ctx,
+        // Preserve authentication and local scheduling without exposing the
+        // cached entrypoint when loopback dispatch is disabled.
+        ctx: edgeCacheEnabled
+          ? ctx
+          : { waitUntil: (task) => ctx.waitUntil(task) },
         edgeEntrypoint: edgeExportName,
-        versionId: options.getVersionId?.(env) ?? null,
-        cacheEnv: options.getCacheEnv?.(env) ?? undefined,
+        versionId: options.getVersionId?.(env) ?? resolveDefaultVersionId(env),
+        cacheEnv:
+          (options.getCacheEnv ?? resolveDefaultCacheEnv)(env) ?? undefined,
         scopeHashSecret: options.ruleOptions?.scopeHashSecret,
         streamBody: frameOptions?.streamBody,
         props: (frameUrl) =>
           options.resolveProps(new Request(frameUrl.toString()), env),
         resolveAuth: frameOptions?.resolveAuth,
-        classifyFrame:
-          frameOptions?.classifyFrame ??
-          ((frameUrl, { parentRequest: pReq }) => {
-            const probeReq = new Request(frameUrl.toString(), {
-              method: "GET",
-              headers: pReq.headers,
-            });
-            const ev = rules.evaluate(
-              probeReq,
-              env,
-              options.resolveProps(probeReq, env)
-            );
-            if (ev.scope === "public" || ev.scope === "public-ignore-auth") {
-              return { scope: "public" };
-            }
-            if (ev.scope === "segment" && ev.scopeIdentity) {
-              return { scope: "segment", id: ev.scopeIdentity.id };
-            }
-            if (
-              (ev.scope === "user" || ev.scope === "tenant") &&
-              ev.scopeIdentity
-            ) {
-              if (ev.missingUserEpoch) {
-                return { scope: "uncached" };
-              }
-              return {
-                scope: ev.scope,
-                id: ev.scopeIdentity.id,
-                epoch: ev.scopeEpoch,
-              };
-            }
-            return { scope: "uncached" };
-          }),
-        fallbackFetch: (req) => frameTargetRouter.fetch(req),
+        classifyFrame: frameOptions.classifyFrame,
+        fallbackFetch: (req) => {
+          const live = () =>
+            frameTargetRouter.fetch(markOriginBypassRequest(req));
+          return appEnabled
+            ? live()
+            : runWithCacheContext({ valueCacheDisabled: true }, live);
+        },
       });
     },
     createCacheMiddleware(middlewareOptions) {
-      return createRemixCacheMiddleware<TEnv, TProps>({
+      const middleware = createRemixCacheMiddleware<TEnv, TProps>({
         edgeEntrypoint: edgeExportName,
         secret: options.ruleOptions?.scopeHashSecret,
         getVersionId: options.getVersionId,
         getCacheEnv: options.getCacheEnv,
         apiVersion: options.config?.apiVersion,
         props: (req, env) => options.resolveProps(req, env),
-        classify:
-          middlewareOptions?.classify ??
-          ((_url, { request, env }) => {
-            const ev = rules.evaluate(
-              request,
-              env,
-              options.resolveProps(request, env)
-            );
-            if (ev.scope === "public" || ev.scope === "public-ignore-auth") {
-              return ev.kind === "api" ? "public-api" : "public-ui";
-            }
-            if (ev.scope === "segment" && ev.scopeIdentity) {
-              return { lane: "segment", cohortId: ev.scopeIdentity.id };
-            }
-            if (ev.scope === "user" && ev.storage === "scoped-edge") {
-              return {
-                lane: "user-private",
-                ...(ev.scopeIdentity?.epoch
-                  ? { epoch: ev.scopeIdentity.epoch }
-                  : {}),
-              };
-            }
-            if (
-              ev.scope === "tenant" &&
-              ev.storage === "scoped-edge" &&
-              ev.scopeIdentity
-            ) {
-              return {
-                lane: "tenant-private",
-                tenantId: ev.scopeIdentity.id,
-                epoch: ev.scopeIdentity.epoch,
-              };
-            }
-            return "uncached";
-          }),
         ...middlewareOptions,
+        classify: !edgeCacheEnabled
+          ? () => "uncached"
+          : (middlewareOptions?.classify ??
+            ((_url, { request, env }) => {
+              const ev = rules.evaluate(
+                request,
+                env,
+                options.resolveProps(request, env)
+              );
+              if (
+                ev.edgeCache === false ||
+                rules.toGatewayDecision(ev).kind === "private"
+              )
+                return "uncached";
+              if (ev.scope === "public" || ev.scope === "public-ignore-auth") {
+                return ev.kind === "api" ? "public-api" : "public-ui";
+              }
+              if (ev.scope === "segment" && ev.scopeIdentity) {
+                return { lane: "segment", cohortId: ev.scopeIdentity.id };
+              }
+              if (ev.scope === "user" && ev.storage === "scoped-edge") {
+                return {
+                  lane: "user-private",
+                  ...(ev.scopeIdentity?.epoch
+                    ? { epoch: ev.scopeIdentity.epoch }
+                    : {}),
+                };
+              }
+              if (
+                ev.scope === "tenant" &&
+                ev.storage === "scoped-edge" &&
+                ev.scopeIdentity
+              ) {
+                return {
+                  lane: "tenant-private",
+                  tenantId: ev.scopeIdentity.id,
+                  epoch: ev.scopeIdentity.epoch,
+                };
+              }
+              return "uncached";
+            })),
       });
+      if (middlewareOptions?.classify) return middleware;
+      return async (context, next) => {
+        const req = context.request;
+        const active = getRequestCacheContext();
+        if (
+          !active ||
+          isOriginBypassRequest(req) ||
+          req.method !== "GET" ||
+          !isRemixFrameRequest(req)
+        ) {
+          return middleware(context, next);
+        }
+        const ctx = middlewareOptions?.getExecutionContext
+          ? middlewareOptions.getExecutionContext()
+          : active.execCtx;
+        if (!ctx) return middleware(context, next);
+        const env =
+          middlewareOptions?.getEnv?.() ?? (active.runtimeEnv as TEnv);
+        return dispatchFrame(req, env, ctx, () => middleware(context, next));
+      };
     },
     createEntrypoints(WorkerEntrypointBase: WorkerEntrypointConstructorLike) {
       const classes = createCloudflareEntrypoints<TEnv, TProps, string, string>(
@@ -961,7 +1135,8 @@ export function createCacheDiagnosticsHandler<TEnv, TProps>(
     const evaluated = options.rules.evaluate(syntheticReq, env, props);
     const gatewayDecision = options.rules.toGatewayDecision(evaluated);
 
-    const cacheEnv = options.getCacheEnv?.(env)?.trim() || undefined;
+    const cacheEnv =
+      (options.getCacheEnv ?? resolveDefaultCacheEnv)(env)?.trim() || undefined;
     const r2Key = runWithCacheContext(
       {
         isolated: true,
@@ -979,7 +1154,7 @@ export function createCacheDiagnosticsHandler<TEnv, TProps>(
         ) {
           return buildR2HtmlKey(
             evaluated.cacheKey,
-            options.getVersionId?.(env) ?? null
+            options.getVersionId?.(env) ?? resolveDefaultVersionId(env)
           );
         }
         if (

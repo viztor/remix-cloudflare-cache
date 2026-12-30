@@ -8,6 +8,10 @@
  */
 
 import {
+  resolveDefaultCacheEnv,
+  resolveDefaultVersionId,
+} from "./cache-version.ts";
+import {
   REMIX_CACHE_INTERNAL_API_VERSION_PROP,
   REMIX_CACHE_INTERNAL_COHORT_PROP,
   REMIX_CACHE_INTERNAL_ENV_PROP,
@@ -26,6 +30,8 @@ import {
 import {
   appendVaryHeader,
   forbidsStorage,
+  hasCredentials,
+  isComponentRequest,
   stripCdnCacheHeaders,
 } from "./http-utils.ts";
 import {
@@ -36,7 +42,13 @@ import {
   DEFAULT_PRERENDER_PREFIX,
   isInternalPrerenderPath,
 } from "./prerender-paths.ts";
+import {
+  assetDirectories,
+  matchesSnapshot,
+  type StaticDeliveryOptions,
+} from "./static-delivery.ts";
 import type {
+  AssetFetcherLike,
   CacheRuntimeConfig,
   EdgeInvalidatorMap,
   ExecutionContextLike,
@@ -55,6 +67,8 @@ export type EntrypointFetcher = {
 export type GatewayRouteDecision<TProps> =
   | {
       kind: "html";
+      /** False always runs in place; true keeps the cached call even for a listed snapshot. */
+      edgeCache?: boolean;
       props: TProps;
       cacheKey: string;
       /** Optional canonical URL passed as `cf.cacheKey` without mutating `request.url`. */
@@ -81,6 +95,8 @@ export type GatewayRouteDecision<TProps> =
     }
   | {
       kind: "api";
+      /** False runs fallbackApi in the gateway without a cached loopback. */
+      edgeCache?: boolean;
       props: TProps;
       cacheKey: string;
       /** Optional canonical URL passed as `cf.cacheKey` without mutating `request.url`. */
@@ -120,6 +136,10 @@ export type GatewayOptions<TEnv, TProps> = {
   config?: CacheRuntimeConfig;
   /** Internal prerender asset prefix shielded with 404 on external requests. Defaults to `"/__prerender"`. */
   prerenderPrefix?: string;
+  /** Exact gateway documents and asset-first directories. Applied after early redirects. */
+  staticDelivery?: StaticDeliveryOptions;
+  /** Resolve the binding used by fallbackHtml. Without it automatic snapshot dispatch stays off. */
+  getAssets?: (env: TEnv) => AssetFetcherLike | null | undefined;
   /** Optional early redirect or fast-response hook executed before classification. */
   earlyResponse?: (
     request: Request,
@@ -216,12 +236,7 @@ export function detectRemixRepresentation(
 ): RemixRepresentationKind {
   const pathname = new URL(request.url).pathname;
   if (pathname.endsWith(".data")) return "data";
-  if (
-    request.headers.has("rsc") ||
-    (request.headers.get("accept") ?? "").includes("text/x-component")
-  ) {
-    return "frame";
-  }
+  if (isComponentRequest(request.headers)) return "frame";
   if (request.headers.has("x-remix-frame")) {
     const varyByUnnamedFrame = options?.varyByUnnamedFrame ?? true;
     if (varyByUnnamedFrame || Boolean(readRemixFrameTarget(request))) {
@@ -320,7 +335,7 @@ function stampPrivateOutwardResponse(
   response: Response,
   privateBrowserMaxAgeSec = 0,
   strictNoStore = false,
-  frameTarget?: string | null
+  html = false
 ): Response {
   const headers = new Headers(response.headers);
   if (
@@ -343,14 +358,18 @@ function stampPrivateOutwardResponse(
   }
   stripCdnCacheHeaders(headers);
   appendVaryHeader(headers, "Cookie", "Authorization");
-  if (frameTarget) {
-    appendVaryHeader(headers, "X-Remix-Target");
-  }
+  if (html) varyByRepresentation(headers);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
   });
+}
+
+// The internal Worker key includes the representation and target; a browser
+// or downstream CDN only has the URL and Vary, including on the document.
+function varyByRepresentation(headers: Headers): void {
+  appendVaryHeader(headers, "X-Remix-Frame", "X-Remix-Target", "Accept", "RSC");
 }
 
 /** Mark a response strictly private and uncacheable by browsers and edge caches. */
@@ -391,6 +410,8 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
   const gatewayEnabled = options.enabled !== false;
   const edgeCacheEnabled = gatewayEnabled && options.edgeCache !== false;
   const prefix = options.prerenderPrefix ?? DEFAULT_PRERENDER_PREFIX;
+  const delivery = options.staticDelivery;
+  const directories = assetDirectories(delivery?.assetOnlyPrefixes);
   const isolateCacheController = gatewayEnabled
     ? createIsolateCacheController(options.isolateCache)
     : null;
@@ -411,19 +432,17 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
         if (early) return early;
       }
 
+      if (
+        directories.length &&
+        (request.method === "GET" || request.method === "HEAD") &&
+        directories.some((dir) => url.pathname.startsWith(dir))
+      ) {
+        return stampPrivateNoStore(new Response(null, { status: 404 }));
+      }
+
       const decision = options.classify(request, env);
 
-      if (!gatewayEnabled) {
-        if (decision.kind === "html") {
-          return stampPrivateNoStore(
-            await options.fallbackHtml(request, decision.props, env, ctx)
-          );
-        }
-        if (decision.kind === "api") {
-          return stampPrivateNoStore(
-            await options.fallbackApi(request, decision.props, env, ctx)
-          );
-        }
+      if (!gatewayEnabled && decision.kind === "private") {
         return stampPrivateNoStore(
           await runWithCacheContext(
             {
@@ -432,6 +451,7 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
               r2: false,
               sharedCache: false,
               tagManifest: false,
+              valueCacheDisabled: true,
               config: options.config,
               isolated: true,
             },
@@ -440,20 +460,12 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
         );
       }
 
-      const rawCacheEnv = options.getCacheEnv
-        ? options.getCacheEnv(env)
-        : typeof (env as { REMIX_CACHE_ENV?: unknown } | null)
-              ?.REMIX_CACHE_ENV === "string"
-          ? (env as { REMIX_CACHE_ENV: string }).REMIX_CACHE_ENV
-          : null;
+      const rawCacheEnv = (options.getCacheEnv ?? resolveDefaultCacheEnv)(env);
       const cacheEnv = rawCacheEnv?.trim() || null;
 
       if (decision.kind === "html") {
         const versionId =
-          options.getVersionId?.(env) ??
-          (env as { CF_VERSION_METADATA?: { id?: string } } | null | undefined)
-            ?.CF_VERSION_METADATA?.id ??
-          "dev";
+          options.getVersionId?.(env) ?? resolveDefaultVersionId(env) ?? "dev";
         const varyByUnnamedFrame = options.varyByUnnamedFrame ?? true;
         const rep =
           decision.representation ??
@@ -508,9 +520,22 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
           Boolean(decision.privateOutward) ||
           Boolean(decision.cohort) ||
           Boolean(decision.verifiedScope);
-        const entrypoint = edgeCacheEnabled
-          ? (options.resolveHtmlEntrypoint?.(ctx, enrichedProps) ?? null)
-          : null;
+        const inPlaceSnapshot =
+          edgeCacheEnabled &&
+          decision.edgeCache === undefined &&
+          delivery?.prerenderPaths?.has(url.pathname) &&
+          !isPrivateHtmlOutward &&
+          rep === "html" &&
+          !target &&
+          (request.method === "GET" || request.method === "HEAD") &&
+          !request.headers.has("range") &&
+          !hasCredentials(outboundReq.headers) &&
+          matchesSnapshot(url, request.headers, delivery.trackingParams) &&
+          Boolean(options.getAssets?.(env));
+        const entrypoint =
+          edgeCacheEnabled && decision.edgeCache !== false && !inPlaceSnapshot
+            ? (options.resolveHtmlEntrypoint?.(ctx, enrichedProps) ?? null)
+            : null;
         const invokeUpstream = async () =>
           entrypoint
             ? await entrypoint.fetch(outboundReq, {
@@ -525,6 +550,8 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
                 )
               );
 
+        // Disabling storage must not drop verified props or restore credentials.
+        if (!gatewayEnabled) return stampPrivateNoStore(await invokeUpstream());
         const response = isolateCacheController
           ? await isolateCacheController.execute({
               laneKind: "html",
@@ -546,19 +573,16 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
             response,
             decision.privateBrowserMaxAgeSec,
             decision.privateOutwardNoStore ?? Boolean(decision.verifiedScope),
-            target
+            true
           );
         }
-        if (target) {
-          const outHeaders = new Headers(response.headers);
-          appendVaryHeader(outHeaders, "X-Remix-Target");
-          return new Response(response.body, {
-            status: response.status,
-            statusText: response.statusText,
-            headers: outHeaders,
-          });
-        }
-        return response;
+        const outHeaders = new Headers(response.headers);
+        varyByRepresentation(outHeaders);
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: outHeaders,
+        });
       }
 
       if (decision.kind === "api") {
@@ -606,9 +630,10 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
           Boolean(decision.privateOutward) ||
           Boolean(decision.cohort) ||
           Boolean(decision.verifiedScope);
-        const entrypoint = edgeCacheEnabled
-          ? (options.resolveApiEntrypoint?.(ctx, enrichedProps) ?? null)
-          : null;
+        const entrypoint =
+          edgeCacheEnabled && decision.edgeCache !== false
+            ? (options.resolveApiEntrypoint?.(ctx, enrichedProps) ?? null)
+            : null;
         const invokeUpstream = async () =>
           entrypoint
             ? await entrypoint.fetch(outboundReq, {
@@ -623,6 +648,7 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
                 )
               );
 
+        if (!gatewayEnabled) return stampPrivateNoStore(await invokeUpstream());
         const response = isolateCacheController
           ? await isolateCacheController.execute({
               laneKind: "api",
@@ -662,6 +688,8 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
           execCtx: ctx,
           runtimeEnv: env,
           r2,
+          buildVersion:
+            options.getVersionId?.(env) ?? resolveDefaultVersionId(env),
           tagManifest: options.tagManifest,
           edgeInvalidators,
           config: {

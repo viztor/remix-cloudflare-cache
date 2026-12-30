@@ -309,6 +309,7 @@ function createStagingScope(
     tagSnapshotEnabled: callerScope?.tagSnapshotEnabled ?? true,
     edgeInvalidators: callerScope ? { ...callerScope.edgeInvalidators } : {},
     config: cfg,
+    valueCacheDisabled: callerScope?.valueCacheDisabled,
     requestToken: callerScope?.requestToken ?? {},
     requestCacheRoot: callerScope?.requestCacheRoot ?? new WeakMap(),
     collectedTags: new Set(),

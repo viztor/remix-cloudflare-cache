@@ -40,6 +40,14 @@ export function encodePrerenderTarget(target: string): string {
   return encodeURIComponent(clean);
 }
 
+function encodeRoutePath(pathname: string): string {
+  return pathname
+    .replace(/^\/|\/$/g, "")
+    .split("/")
+    .map(encodePrerenderSegment)
+    .join("/");
+}
+
 /**
  * Map `(variantKey, pathname)` to an internal static asset URL path, e.g.:
  *   `("item/en", "/guides/verify")` → `"/__prerender/item/en/guides/verify.html"`
@@ -59,22 +67,8 @@ export function buildPrerenderAssetPath(
     .filter(Boolean)
     .map(encodePrerenderSegment)
     .join("/");
-  const cleanPath =
-    pathname.length > 1 && pathname.endsWith("/")
-      ? pathname.slice(0, -1)
-      : pathname || "/";
-
   const base = cleanVariant ? `${cleanPrefix}/${cleanVariant}` : cleanPrefix;
-  if (cleanPath === "/") {
-    return `${base}/index.html`;
-  }
-
-  const encoded = cleanPath
-    .slice(1)
-    .split("/")
-    .map(encodePrerenderSegment)
-    .join("/");
-  return `${base}/${encoded}.html`;
+  return `${base}/${encodeRoutePath(pathname) || "index"}.html`;
 }
 
 /** True when a public request targets the private prerender asset directory. */
@@ -99,19 +93,6 @@ export function buildStaticFrameAssetPath(
 ): string {
   const cleanPrefix = prefix.replace(/\/+$/, "");
   const cleanTarget = encodePrerenderTarget(target);
-  const cleanPath =
-    pathname.length > 1 && pathname.endsWith("/")
-      ? pathname.slice(0, -1)
-      : pathname || "/";
-
-  if (cleanPath === "/") {
-    return `${cleanPrefix}/${cleanTarget}/index.html`;
-  }
-
-  const encoded = cleanPath
-    .slice(1)
-    .split("/")
-    .map(encodePrerenderSegment)
-    .join("/");
-  return `${cleanPrefix}/${cleanTarget}/${encoded}/index.html`;
+  const encoded = encodeRoutePath(pathname);
+  return `${cleanPrefix}/${cleanTarget}/${encoded ? `${encoded}/` : ""}index.html`;
 }

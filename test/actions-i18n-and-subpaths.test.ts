@@ -44,6 +44,7 @@ import {
   createMockR2Bucket,
   createWaitUntilCollector,
 } from "../src/testing.ts";
+import { useClock } from "./clock.ts";
 
 test("React 19 cacheSignal() aborts on scope exit and isolates detached SWR observations", async () => {
   assert.equal(cacheSignal(), null);
@@ -82,6 +83,7 @@ test("React 19 cacheSignal() aborts on scope exit and isolates detached SWR obse
 });
 
 test("Next.js 16 minimum-wins cacheLife propagation tightens HTML and API responses on both MISS and HIT", async () => {
+  const advance = useClock();
   resetDataCache();
   resetHtmlStoreState();
   resetApiStoreState();
@@ -142,6 +144,7 @@ test("Next.js 16 minimum-wins cacheLife propagation tightens HTML and API respon
   await wait.flush();
 
   // Second request hitting warm L1 loaders in an API route STILL propagates minimum-wins cacheLife!
+  advance(1000);
   await runWithCacheContext(
     { execCtx: wait.ctx, r2: r2.bucket, isolated: true },
     async () => {
@@ -157,9 +160,9 @@ test("Next.js 16 minimum-wins cacheLife propagation tightens HTML and API respon
           return jsonResponse({ c, t });
         }
       );
-      assert.match(
-        api.headers.get("cdn-cache-control") ?? "",
-        /^public, max-age=(?:9|10), stale-while-revalidate=(?:79|80), stale-if-error=86400$/
+      assert.equal(
+        api.headers.get("cdn-cache-control"),
+        "public, max-age=9, stale-while-revalidate=80, stale-if-error=86400"
       );
     }
   );

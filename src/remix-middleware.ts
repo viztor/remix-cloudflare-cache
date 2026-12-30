@@ -56,6 +56,10 @@ import {
   type CacheContext,
 } from "./action-cache.ts";
 import type { OptionalRouterTransform } from "./cache-context.ts";
+import {
+  resolveDefaultCacheEnv,
+  resolveDefaultVersionId,
+} from "./cache-version.ts";
 import { DEFAULT_EDGE_CACHE_ENTRYPOINT } from "./cloudflare-config.ts";
 import {
   REMIX_CACHE_INTERNAL_API_VERSION_PROP,
@@ -255,20 +259,9 @@ function appendVary(headers: Headers, name: string): void {
   }
 }
 
-function isRemixFrameRequest(request: Request): boolean {
+export function isRemixFrameRequest(request: Request): boolean {
   const val = request.headers.get("x-remix-frame")?.trim().toLowerCase();
   return val === "true" || val === "1";
-}
-
-function resolveDefaultVersionId(env: unknown): string | null {
-  const meta = (env as { CF_VERSION_METADATA?: { id?: unknown } } | null)
-    ?.CF_VERSION_METADATA;
-  return typeof meta?.id === "string" && meta.id.trim() ? meta.id.trim() : null;
-}
-
-function resolveDefaultCacheEnv(env: unknown): string | null {
-  const raw = (env as { REMIX_CACHE_ENV?: unknown } | null)?.REMIX_CACHE_ENV;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 function resolveDefaultSecret(env: unknown): EpochSecretInput | null {
@@ -526,8 +519,8 @@ export function createRemixCacheMiddleware<
         null;
       const activeEpoch = getActiveUserEpoch(uid);
       const verifiedEpoch =
-        explicitEpoch ??
         activeEpoch ??
+        explicitEpoch ??
         (cookieName
           ? readVerifiedUserEpochOrNull(req, uid, secret, cookieName, nowMs)
           : null);

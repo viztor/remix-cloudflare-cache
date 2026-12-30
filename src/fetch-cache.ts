@@ -36,7 +36,13 @@ import {
   scheduleBackground,
 } from "./context.ts";
 import { sha256HexSync } from "./crypto.ts";
-import { forbidsStorage, hasCredentials, sharedMaxAge } from "./http-utils.ts";
+import { captureRefresh } from "./fence.ts";
+import {
+  forbidsStorage,
+  hasCredentials,
+  sharedMaxAge,
+  upstreamAge,
+} from "./http-utils.ts";
 import {
   ByteBoundedLruCache,
   isL1CacheAdapter,
@@ -63,7 +69,7 @@ import type {
   ResolvedCacheLife,
   SharedCacheLike,
 } from "./types.ts";
-import { createWorkersCacheApiStore } from "./workers-cache-api.ts";
+import { createGuardedCacheApiStore } from "./workers-cache-api.ts";
 
 export type FetchCacheStrategy =
   | "tiered"
@@ -682,8 +688,10 @@ function observeFetch(
           expire: policy.revalidate + Math.max(0, policy.swr ?? 0),
         }
       : resolveFetchLife(options);
-    // Match the whole seconds carried by the HTTP Age header.
-    const age = Math.floor(result.ageSec);
+    // A stored hit can only pass whole remaining seconds to a new parent.
+    const age = result.cacheStatus.startsWith("HIT-")
+      ? Math.ceil(result.ageSec)
+      : Math.floor(result.ageSec);
     cacheLife({
       stale: Math.max(0, life.stale - age),
       revalidate: Math.max(0, life.revalidate - age),
@@ -971,6 +979,7 @@ export async function cachedFetchWithMeta(
       options.r2 === false ||
       !(options.storage ?? ctx?.r2));
   if (
+    ctx?.valueCacheDisabled ||
     options?.enabled === false ||
     (strategy !== "tiered" && options?.decidePolicy) ||
     (strategy === "workers-cache-api" && options?.l2 === false) ||
@@ -1127,26 +1136,40 @@ export async function cachedFetchWithMeta(
         cfOpts.cacheEverything ??= true;
         cfOpts.cacheTtl = life.revalidate;
       }
-      const res = await fetchFn(
-        normalized.url,
-        buildNativeRequestInit(normalized, options, cfOpts)
-      );
-      const ageSec = Math.max(0, Number(res.headers.get("age")) || 0);
+      // A forced render must see the origin even when the native CDN entry
+      // is warm. This is a subrequest bypass, not a purge of the zone cache.
+      const init = bypassReads
+        ? buildNativeRequestInit(normalized, { ...options, cache: "no-store" })
+        : buildNativeRequestInit(normalized, options, cfOpts);
+      const res = await fetchFn(normalized.url, init);
+      const ageSec = upstreamAge(res.headers);
+      const cacheStatus = bypassReads ? "BYPASS" : "CF-EDGE";
       return {
-        policy: rejectSharedResponse(res, options) ? "skip" : undefined,
-        response: withFetchCacheHeader(res, "CF-EDGE"),
-        cacheStatus: "CF-EDGE",
+        policy: rejectSharedResponse(res, options)
+          ? "skip"
+          : bypassReads
+            ? { ...life, swr: life.expire - life.revalidate }
+            : undefined,
+        response: withFetchCacheHeader(res, cacheStatus),
+        cacheStatus,
         ageSec,
         strategy,
       };
     }
 
+    const current = captureRefresh(
+      `fetch:${strategy}:${memoryKey}`,
+      ctx?.isOnDemandRevalidate
+    );
     // ── Strategy 3: workers-cache-api (PoP-local caches.default/open) ───────
     if (strategy === "workers-cache-api") {
-      const store = createWorkersCacheApiStore({
-        cacheName: options?.cacheName,
-        cache: typeof options?.l2 === "object" ? options.l2 : undefined,
-      });
+      const store = createGuardedCacheApiStore(
+        {
+          cacheName: options?.cacheName,
+          cache: typeof options?.l2 === "object" ? options.l2 : undefined,
+        },
+        current
+      );
       const key = `fetch/${keyHash}`;
       const hit = bypassReads ? null : await store.match(key);
       const allowed = options?.cacheableStatuses ?? [200];
@@ -1166,15 +1189,14 @@ export async function cachedFetchWithMeta(
           Array.isArray(meta.tags) &&
           meta.tags.every((t) => typeof t === "string")
         ) {
-          const ageSec = Math.max(
-            0,
-            (Date.now() - meta.at) / 1000,
-            Number(hit.headers.get("age")) || 0
-          );
+          const ttl = Math.min(meta.ttl, life.revalidate);
+          const ageAtMatch = upstreamAge(hit.headers);
+          const ageNow = () =>
+            Math.max(ageAtMatch, (Date.now() - meta.at) / 1000);
           const allTags = [...new Set([...tags, ...meta.tags])];
-          if (
+          const valid =
             !rejectSharedResponse(hit, options) &&
-            ageSec < Math.min(meta.ttl, life.revalidate) &&
+            ageNow() < ttl &&
             allowed.includes(hit.status) &&
             !hasPendingRevalidatedTag(allTags) &&
             (!tagManifestEnabled ||
@@ -1182,17 +1204,20 @@ export async function cachedFetchWithMeta(
                 enabled: true,
                 store: customTagStore ?? false,
                 useSnapshot,
-              })) === "fresh")
-          ) {
+              })) === "fresh");
+          const ageSec = ageNow();
+          if (valid && ageSec < ttl) {
             const response = withFetchCacheHeader(hit, "HIT-L2", ageSec);
             response.headers.delete(INTERNAL_FETCH_L2_META_HEADER);
             return {
               response,
               cacheStatus: "HIT-L2",
-              policy: {
-                revalidate: Math.min(meta.ttl, life.revalidate),
-                stale: life.stale,
-              },
+              policy: current()
+                ? {
+                    revalidate: ttl,
+                    stale: life.stale,
+                  }
+                : "skip",
               storedTags: meta.tags,
               ageSec,
               strategy,
@@ -1207,13 +1232,15 @@ export async function cachedFetchWithMeta(
         buildNativeRequestInit(normalized, options)
       );
       let status: FetchCacheStatus = "BYPASS";
-      const ageSec = Math.max(0, Number(response.headers.get("age")) || 0);
-      const at = startedAt - ageSec * 1000;
+      const originAge = upstreamAge(response.headers);
+      const at = startedAt - originAge * 1000;
+      const ageNow = () => Math.max(originAge, (Date.now() - at) / 1000);
       const ttl = Math.min(life.revalidate, sharedMaxAge(response.headers));
       const meta = encodeMetadataHeader({ at, ttl, tags });
       if (
         meta &&
-        ageSec < ttl &&
+        current() &&
+        ageNow() < ttl &&
         !rejectSharedResponse(response, options) &&
         allowed.includes(response.status) &&
         (!tagManifestEnabled ||
@@ -1221,6 +1248,8 @@ export async function cachedFetchWithMeta(
             "fresh")
       ) {
         response = new Response(response.body, response);
+        const age = Math.floor(ageNow());
+        if (age > originAge) response.headers.set("age", String(age));
         response.headers.set(INTERNAL_FETCH_L2_META_HEADER, meta);
         if (
           await store.put(key, response, {
@@ -1233,6 +1262,8 @@ export async function cachedFetchWithMeta(
         // put() tees the wrapped stream. Return its untouched branch.
         response.headers.delete(INTERNAL_FETCH_L2_META_HEADER);
       }
+      const ageSec = Math.floor(ageNow());
+      if (!current() || ageSec >= ttl) status = "BYPASS";
       return {
         response: withFetchCacheHeader(response, status, ageSec),
         cacheStatus: status,
@@ -1299,10 +1330,10 @@ export async function cachedFetchWithMeta(
       ) {
         return "skip";
       }
-      const ageSec = Math.max(0, Number(response.headers.get("age")) || 0);
-      const at = startedAt - ageSec * 1000;
+      const originAge = upstreamAge(response.headers);
+      const at = startedAt - originAge * 1000;
       const maxAge = sharedMaxAge(response.headers);
-      if (ageSec >= maxAge) return "skip";
+      if (!current() || originAge >= maxAge) return "skip";
       // Bound the stream before a payload callback can read an oversized clone.
       const captured = await captureResponseEntry(
         response,
@@ -1320,7 +1351,7 @@ export async function cachedFetchWithMeta(
           if (!copy.bodyUsed) void copy.body?.cancel().catch(() => {});
         }
       }
-      if (decision === "skip") return "skip";
+      if (decision === "skip" || !current()) return "skip";
       const requested = boundFetchPolicy(decision, life, options);
       const rev = Math.floor(Math.min(requested.revalidate, maxAge));
       // A stale-on-error fallback is also reuse. Persist the origin ceiling
@@ -1340,6 +1371,9 @@ export async function cachedFetchWithMeta(
         swr,
         stale: Math.min(requested.stale ?? 300, originLimit),
       };
+      // Capturing the body and evaluating a payload policy can consume the
+      // entire upstream freshness window, even on a cold miss.
+      const ageSec = Math.max(originAge, (Date.now() - at) / 1000);
       if (!(rev > ageSec) || !Number.isFinite(rev + swr)) return "skip";
       if (policy.scope === "private") return policy;
       const merged = policy.tags?.length
@@ -1434,7 +1468,6 @@ export async function cachedFetchWithMeta(
         store: customTagStore,
         r2: r2 ?? false,
         useSnapshot,
-        nowMs: now,
       });
       const ageMs = Math.max(0, Date.now() - entry.at);
       const ageSec = ageMs / 1000;
@@ -1442,8 +1475,9 @@ export async function cachedFetchWithMeta(
       const effRevSec = Math.floor(policy.revalidate);
       const effSwrSec = Math.max(0, Math.floor(policy.swr ?? 0));
       const effExpireMs = (effRevSec + effSwrSec) * 1000;
+      const superseded = !current();
       if (tagState === "fresh" && ageSec < effRevSec) {
-        if (hitLabel !== "HIT-L1") {
+        if (!superseded && hitLabel !== "HIT-L1") {
           setL1FetchEntry(
             activeL1,
             memoryKey,
@@ -1454,7 +1488,7 @@ export async function cachedFetchWithMeta(
             now
           );
         }
-        if (hitLabel === "HIT-L3" && sharedCache) {
+        if (!superseded && hitLabel === "HIT-L3" && sharedCache) {
           const remainingSec = Math.max(
             1,
             Math.ceil((effExpireMs - ageMs) / 1000)
@@ -1464,7 +1498,7 @@ export async function cachedFetchWithMeta(
           );
         }
         return {
-          policy,
+          policy: superseded ? "skip" : policy,
           storedTags: entry.tags,
           response: buildResponseFromEntry(
             entry,
@@ -1478,6 +1512,7 @@ export async function cachedFetchWithMeta(
         };
       }
 
+      if (superseded) return null;
       if (tagState !== "expired" && effRevSec > 0 && ageMs < effExpireMs) {
         if (hitLabel !== "HIT-L1")
           setL1FetchEntry(
@@ -1566,13 +1601,16 @@ export async function cachedFetchWithMeta(
     }
 
     const policy = await storeResponse(upstream, startedAt, false);
+    const ageSec =
+      upstreamAge(upstream.headers) +
+      Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
     const status =
       policy === "skip" || policy?.scope === "private" ? "BYPASS" : "MISS";
     return {
-      policy,
-      response: withFetchCacheHeader(upstream, status),
+      policy: current() ? policy : "skip",
+      response: withFetchCacheHeader(upstream, status, ageSec),
       cacheStatus: status,
-      ageSec: Math.max(0, Number(upstream.headers.get("age")) || 0),
+      ageSec,
       strategy,
     };
   };

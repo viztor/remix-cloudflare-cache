@@ -18,13 +18,16 @@
  *
  * run({
  *   loadModule: async (url, name) => (await import(url))[name],
- *   resolveFrame: createStaticFrameResolver({ staticFrames: STATIC_FRAMES }),
- *   prefetch: createStaticFramePrefetch({ staticFrames: STATIC_FRAMES }),
+ *   resolveFrame: createStaticFrameResolver({ staticFrames: STATIC_FRAMES, htmlHandling: "none" }),
+ *   prefetch: createStaticFramePrefetch({ staticFrames: STATIC_FRAMES, htmlHandling: "none" }),
  * });
  * ```
  */
 
-export const DEFAULT_STATIC_FRAMES_PREFIX = "/_frames";
+import type { CloudflareHtmlHandling } from "./cloudflare-config.ts";
+import { isHtmlContentType } from "./http-utils.ts";
+import { buildStaticFrameAssetPath } from "./prerender-paths.ts";
+export { DEFAULT_STATIC_FRAMES_PREFIX } from "./prerender-paths.ts";
 
 export type StaticFrameResolveOptions = {
   target?: string;
@@ -39,17 +42,22 @@ export type BrowserResolveFrameFn = (
   options?: StaticFrameResolveOptions
 ) => Promise<ReadableStream<Uint8Array> | string>;
 
-export type StaticFrameResolverOptions = {
-  /** Named `<Frame name="...">` targets whose GET content is prerendered under `/_frames/<target>/...`. */
-  staticFrames: Iterable<string>;
+type StaticFrameUrlOptions = {
   /** Static frames URL prefix served by Cloudflare Static Assets. Defaults to `"/_frames"`. */
   prefix?: string;
-  /** Optional fallback resolver for dynamic frames or mutations (defaults to standard `fetch`). */
+  /** Set to `"none"` for exact-file hosting. Omit for directory-index URLs. */
+  htmlHandling?: CloudflareHtmlHandling;
+  /** Optional base origin when `window.location.origin` is unavailable. */
+  origin?: string;
+};
+
+export type StaticFrameResolverOptions = StaticFrameUrlOptions & {
+  /** Named `<Frame name="...">` targets whose GET content is prerendered under `/_frames/<target>/...`. */
+  staticFrames: Iterable<string>;
+  /** Handles dynamic frames, mutations and unavailable static fragments. Defaults to `fetch` on the route. */
   fallbackResolveFrame?: BrowserResolveFrameFn;
   /** Optional `fetch` implementation (primarily for unit tests). */
   fetchImpl?: typeof fetch;
-  /** Optional base origin when `window.location.origin` is unavailable (e.g. unit tests). */
-  origin?: string;
 };
 
 export type StaticFramePrefetchContext = {
@@ -58,19 +66,15 @@ export type StaticFramePrefetchContext = {
   signal?: AbortSignal;
 };
 
-export type StaticFramePrefetchOptions = {
+export type StaticFramePrefetchOptions = StaticFrameUrlOptions & {
   /** Named `<Frame name="...">` targets whose GET content is prerendered under `/_frames/<target>/...`. */
   staticFrames: Iterable<string>;
-  /** Static frames URL prefix served by Cloudflare Static Assets. Defaults to `"/_frames"`. */
-  prefix?: string;
   /** Optional fallback prefetch handler for non-static frames and top-level document links. */
   fallbackPrefetch?: (
     context: StaticFramePrefetchContext
   ) => Promise<void> | void;
   /** Optional `fetch` implementation (primarily for unit tests). */
   fetchImpl?: typeof fetch;
-  /** Optional base origin when `window.location.origin` is unavailable. */
-  origin?: string;
 };
 
 function resolveBaseOrigin(override?: string): string {
@@ -81,37 +85,34 @@ function resolveBaseOrigin(override?: string): string {
 
 /**
  * Rewrite a public route URL into its prerendered Cloudflare Static Assets
- * fragment path:
+ * fragment path. Pass `htmlHandling: "none"` to request the exact `index.html`
+ * file instead of the default directory URL:
  *   `("/docs/caching", "docs-pane")` → `"/_frames/docs-pane/docs/caching/"`
  *   `("/", "docs-pane")` → `"/_frames/docs-pane/"`
  */
 export function buildStaticFrameUrl(
   src: string,
   target: string,
-  options?: { prefix?: string; origin?: string }
+  options?: StaticFrameUrlOptions
 ): string {
-  const cleanPrefix = (options?.prefix ?? DEFAULT_STATIC_FRAMES_PREFIX).replace(
-    /\/+$/,
-    ""
-  );
-  const cleanTarget = encodeURIComponent(target.trim());
   const url = new URL(src, resolveBaseOrigin(options?.origin));
-  const normalizedPath = url.pathname.endsWith("/")
-    ? url.pathname
-    : `${url.pathname}/`;
-  return `${cleanPrefix}/${cleanTarget}${normalizedPath}${url.search}`;
+  const file = buildStaticFrameAssetPath(target, url.pathname, options?.prefix);
+  const path =
+    options?.htmlHandling === "none"
+      ? file
+      : file.slice(0, -"index.html".length);
+  return path + url.search;
 }
 
 /**
  * Create a drop-in Remix 3 `run({ resolveFrame })` function that rewrites GET
- * navigations targeting declared `staticFrames` to `/_frames/<target>/<path>/`
- * on Cloudflare's CDN while keeping 100% vanilla `<a>` markup and clean URLs.
+ * navigations targeting declared `staticFrames` to static fragments, using
+ * directory URLs by default or explicit `index.html` with `htmlHandling: "none"`.
  */
 export function createStaticFrameResolver(
   options: StaticFrameResolverOptions
 ): BrowserResolveFrameFn {
   const staticSet = new Set(options.staticFrames);
-  const prefix = options.prefix ?? DEFAULT_STATIC_FRAMES_PREFIX;
   const fetchFn =
     options.fetchImpl ??
     ((input: RequestInfo | URL, init?: RequestInit) =>
@@ -126,14 +127,6 @@ export function createStaticFrameResolver(
     const isStaticPane =
       Boolean(target) && staticSet.has(target!) && method === "GET";
 
-    if (!isStaticPane && options.fallbackResolveFrame) {
-      return options.fallbackResolveFrame(src, frameOptions);
-    }
-
-    const fetchUrl = isStaticPane
-      ? buildStaticFrameUrl(src, target!, { prefix, origin: options.origin })
-      : new URL(src, resolveBaseOrigin(options.origin)).toString();
-
     const headers = new Headers({
       Accept: "text/html",
       "X-Remix-Frame": "true",
@@ -145,7 +138,7 @@ export function createStaticFrameResolver(
       headers.set("X-Remix-Top-Frame-Src", frameOptions.topFrameSrc);
     }
 
-    const response = await fetchFn(fetchUrl, {
+    const init: RequestInit = {
       method,
       body:
         method === "GET" || method === "HEAD"
@@ -153,7 +146,27 @@ export function createStaticFrameResolver(
           : frameOptions?.formData,
       headers,
       signal: frameOptions?.signal,
-    });
+    };
+    if (isStaticPane) {
+      // A deployment can withdraw a fragment while an older tab still
+      // points to it. Resolve the route once instead of rendering a 404.
+      const assetUrl = buildStaticFrameUrl(src, target!, options);
+      const asset = await fetchFn(assetUrl, init).catch((error: unknown) => {
+        if (frameOptions?.signal?.aborted) throw error;
+        return null;
+      });
+      if (asset?.status === 200 && isHtmlContentType(asset.headers))
+        return asset.body ?? (await asset.text());
+      void asset?.body?.cancel().catch(() => {});
+      frameOptions?.signal?.throwIfAborted();
+    }
+    if (options.fallbackResolveFrame)
+      return options.fallbackResolveFrame(src, frameOptions);
+    const base = resolveBaseOrigin(options.origin);
+    const route = new URL(src, base);
+    if (isStaticPane && route.origin !== new URL(base).origin)
+      throw new TypeError("Static frame fallback requires a same-origin route");
+    const response = await fetchFn(route.toString(), init);
     return response.body ?? (await response.text());
   };
 }
@@ -167,7 +180,6 @@ export function createStaticFramePrefetch(
   options: StaticFramePrefetchOptions
 ): (context: StaticFramePrefetchContext) => Promise<void> {
   const staticSet = new Set(options.staticFrames);
-  const prefix = options.prefix ?? DEFAULT_STATIC_FRAMES_PREFIX;
   const fetchFn =
     options.fetchImpl ??
     ((input: RequestInfo | URL, init?: RequestInit) =>
@@ -176,10 +188,7 @@ export function createStaticFramePrefetch(
   return async (context: StaticFramePrefetchContext): Promise<void> => {
     const target = context.target?.trim();
     if (target && staticSet.has(target)) {
-      const staticUrl = buildStaticFrameUrl(context.href, target, {
-        prefix,
-        origin: options.origin,
-      });
+      const staticUrl = buildStaticFrameUrl(context.href, target, options);
       const res = await fetchFn(staticUrl, {
         method: "GET",
         headers: {

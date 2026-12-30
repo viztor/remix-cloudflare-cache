@@ -15,9 +15,12 @@ import { sha256ChunksHexSync, sha256HexSync } from "./crypto.ts";
 import {
   boundMaxAge,
   forbidsStorage,
+  isHtmlContentType,
+  parseCacheDurations,
   parseCsvTags,
   parseCsvTokens,
   stripCdnCacheHeaders,
+  upstreamAge,
 } from "./http-utils.ts";
 import {
   evaluateIsolateTagStateSync,
@@ -49,6 +52,32 @@ export function parseR2MetaNumber(
 
 export { parseCsvTags };
 
+// Retain only the CORS fields used on actual GET/HEAD responses. The Vary
+// fingerprint is checked before these headers can be replayed from R2.
+const corsFields = [
+  "access-control-allow-origin",
+  "access-control-allow-credentials",
+  "access-control-expose-headers",
+];
+
+export function corsMetadata(headers: Headers): Record<string, string> {
+  const metadata: Record<string, string> = {};
+  for (const field of corsFields) {
+    const value = headers.get(field);
+    if (value !== null) metadata[field] = value;
+  }
+  return metadata;
+}
+
+export function restoreCorsHeaders(
+  headers: Headers,
+  metadata: Record<string, string>
+): void {
+  for (const field of corsFields) {
+    if (metadata[field] !== undefined) headers.set(field, metadata[field]);
+  }
+}
+
 // A route key can represent just one response variant at a time. Never reuse
 // it for different request headers, including on SWR and stale-if-error paths.
 export function varyFingerprint(vary: string, request: Request): string {
@@ -67,11 +96,62 @@ export function allowsPublicPolicy(policy: EdgePolicy): boolean {
   );
 }
 
+// These stores have distinct browser and shared policies. Browser max-age=0
+// is common for HTML and must not disable the independently configured CDN.
+export function limitSharedPolicy(
+  policy: EdgePolicy,
+  browser: string | null | undefined,
+  cdn: string | null | undefined,
+  cloudflare?: string | null
+): EdgePolicy {
+  let { freshSec, staleSec, staleIfErrorSec } = policy;
+  if (browser && /\bs-maxage\b/i.test(browser)) {
+    const { shared } = parseCacheDurations(browser);
+    if (shared !== undefined) {
+      freshSec = Math.min(freshSec, shared);
+      staleSec = staleIfErrorSec = 0;
+    }
+  }
+  for (const control of [cdn, cloudflare]) {
+    if (!control) continue;
+    const { maxAge, shared, revalidate, swr, sie } =
+      parseCacheDurations(control);
+    freshSec = Math.min(freshSec, maxAge);
+    if (revalidate || shared !== undefined) {
+      staleSec = staleIfErrorSec = 0;
+    } else {
+      staleSec = Math.min(staleSec, swr ?? 0);
+      staleIfErrorSec = Math.min(staleIfErrorSec, sie ?? 0);
+    }
+  }
+  return { ...policy, freshSec, staleSec, staleIfErrorSec };
+}
+
+export function responsePolicy(
+  headers: Headers,
+  policy: EdgePolicy
+): EdgePolicy {
+  const bounded = limitSharedPolicy(
+    policy,
+    headers.get("cache-control") ?? policy.browser,
+    headers.get("cdn-cache-control"),
+    headers.get("cloudflare-cdn-cache-control")
+  );
+  if (upstreamAge(headers) >= bounded.freshSec) bounded.freshSec = 0;
+  return bounded;
+}
+
 export function applyPublicPolicy(
   headers: Headers,
-  policy: EdgePolicy,
+  route: EdgePolicy,
   tightened: boolean
 ): void {
+  const policy = responsePolicy(headers, route);
+  if (!(policy.freshSec > 0)) {
+    headers.set("cache-control", "private, no-store");
+    stripCdnCacheHeaders(headers);
+    return;
+  }
   headers.set(
     "cache-control",
     boundMaxAge(headers.get("cache-control") ?? policy.browser, policy.freshSec)
@@ -86,30 +166,50 @@ export function applyPublicPolicy(
   } else {
     for (const field of ["cdn-cache-control", "cloudflare-cdn-cache-control"]) {
       const value = headers.get(field);
-      if (value) headers.set(field, boundMaxAge(value, policy.freshSec));
+      if (value)
+        headers.set(
+          field,
+          boundMaxAge(value, policy.freshSec).replace(
+            /((?:^|,)\s*(stale-while-revalidate|stale-if-error)\s*=\s*"?)(\d+)/gi,
+            (_, prefix: string, name: string, raw: string) =>
+              prefix +
+              Math.min(
+                Number(raw),
+                name.toLowerCase() === "stale-if-error"
+                  ? policy.staleIfErrorSec
+                  : policy.staleSec
+              )
+          )
+        );
     }
   }
 }
 
+// Only a confirmed miss (null) can fall back to an older build snapshot.
+// A failed read or an unusable object (undefined) must go to the origin.
 export async function readR2Variant(
   bucket: R2BucketLike,
   key: string,
   request: Request,
   policyFor: (status: number) => EdgePolicy,
   scoped = false
-): Promise<R2ObjectLike | null> {
+): Promise<R2ObjectLike | null | undefined> {
   let obj: R2ObjectLike | null = null;
   try {
     obj = await bucket.get(key);
     const meta = obj?.customMetadata;
-    if (!obj) return null;
+    if (!obj) return obj;
     if (
       meta &&
       (!meta.vary || meta.variant === varyFingerprint(meta.vary, request))
     ) {
       // A rule may have been tightened since an earlier deployment wrote
       // this key. Apply both limits, including on SWR and error fallbacks.
-      const policy = policyFor(parseR2MetaNumber(meta, "status") ?? 200);
+      const route = policyFor(parseR2MetaNumber(meta, "status") ?? 200);
+      // Older objects may carry a shorter CDN directive than their numeric TTL.
+      const policy = scoped
+        ? route
+        : limitSharedPolicy(route, meta.browserCc, meta.cdnCc);
       const freshSec = Math.min(
         policy.freshSec,
         parseR2MetaNumber(meta, "freshSec") ?? 0
@@ -146,10 +246,10 @@ export async function readR2Variant(
       }
     }
   } catch {
-    // A malformed Vary field or unavailable adapter is a miss.
+    // A malformed Vary field or unavailable adapter cannot confirm absence.
   }
   void obj?.body?.cancel().catch(() => {});
-  return null;
+  return undefined;
 }
 
 /** Read UTF-8 text from an `R2ObjectLike` supporting either `.text()` or `.body`. */
@@ -169,16 +269,18 @@ export async function readR2ObjectText(
 /**
  * Read a `Response` body with a hard byte cap, cancelling the stream as soon
  * as the cap is exceeded instead of buffering the full payload first.
+ * `null` means too large to buffer; `undefined` means the stream failed and
+ * a caller holding the other side of a tee must not try to serve it.
  */
 export async function readResponseBytesBounded(
   response: Response,
   maxBytes: number
-): Promise<Uint8Array<ArrayBuffer> | null> {
+): Promise<Uint8Array<ArrayBuffer> | null | undefined> {
   const clRaw = response.headers.get("content-length");
   if (clRaw !== null) {
     const cl = Number(clRaw);
     if (Number.isFinite(cl) && cl > maxBytes) {
-      void response.body?.cancel();
+      void response.body?.cancel().catch(() => {});
       return null;
     }
   }
@@ -201,7 +303,7 @@ export async function readResponseBytesBounded(
     }
   } catch {
     void reader.cancel().catch(() => {});
-    return null;
+    return undefined;
   }
   const bytes = new Uint8Array(new ArrayBuffer(total));
   let offset = 0;
@@ -247,8 +349,7 @@ export function isPubliclyStorableResponse(
   if (forbidsStorage(response.headers)) return false;
 
   if (options?.htmlOnlyOn200 && response.status === 200) {
-    const ct = (response.headers.get("content-type") ?? "").toLowerCase();
-    if (!ct.includes("text/html")) return false;
+    return isHtmlContentType(response.headers);
   }
   return true;
 }
@@ -415,6 +516,52 @@ export function canServeFallback(
   return false;
 }
 
+// Check the edge response before returning its headers. The storage branch
+// checks again after streaming, when the outward headers can no longer change.
+export function invalidatedDuringRender(
+  headers: Headers,
+  startedAt: number,
+  store: TagManifestStore | false | null
+): boolean {
+  if (store === false || !headers.has("cache-tag")) return false;
+  return (
+    evaluateIsolateTagStateSync(
+      parseCsvTags(headers.get("cache-tag")),
+      startedAt - upstreamAge(headers) * 1000,
+      undefined,
+      store
+    ) !== "fresh"
+  );
+}
+
+// A read started before a forced refresh can finish for the original caller,
+// but must not seed another cache with the superseded version.
+export function publicR2Presenter(
+  requestMethod: string,
+  headerName: string,
+  defaultContentType: string,
+  tagStore: TagManifestStore | false | null,
+  current: () => boolean
+) {
+  return (
+    object: R2ObjectLike,
+    storeStatus: "R2-HIT" | "R2-STALE" | "R2-STALE-ERROR",
+    ageSec: number
+  ) => {
+    const response = presentR2PublicObject(object, {
+      requestMethod,
+      headerName,
+      defaultContentType,
+      storeStatus,
+      ageSec,
+      tagStore: tagStore || null,
+    });
+    return current()
+      ? response
+      : stampBypassNoStoreResponse(response, requestMethod, headerName);
+  };
+}
+
 /** Reconstruct a public HTTP `Response` from an R2 ISR object (`R2-HIT`, `R2-STALE`, or `R2-STALE-ERROR`). */
 export function presentR2PublicObject(
   object: R2ObjectLike,
@@ -448,10 +595,11 @@ export function presentR2PublicObject(
     const staleSec = parseR2MetaNumber(meta, "staleSec") ?? 0;
     const sieSec = parseR2MetaNumber(meta, "staleIfErrorSec") ?? 0;
     if (options.storeStatus === "R2-HIT" && freshSec !== null) {
-      const remaining = Math.max(1, Math.floor(freshSec - options.ageSec));
+      // Age already includes upstream and resident time. Subtracting it from
+      // max-age too would make downstream caches charge for that time twice.
       const parts = [
         "public",
-        `max-age=${remaining}`,
+        `max-age=${freshSec}`,
         `stale-while-revalidate=${staleSec}`,
       ];
       if (sieSec > 0) parts.push(`stale-if-error=${sieSec}`);
@@ -476,9 +624,13 @@ export function presentR2PublicObject(
           deadlineMs === null ? Infinity : (deadlineMs - Date.now()) / 1000
         )
       );
+      // Downstream caches subtract the Age we send. Keep only the intended
+      // short grace period available after that subtraction.
       headers.set(
         "cdn-cache-control",
-        remaining > 0 ? `public, max-age=${remaining}` : "no-store"
+        remaining > 0
+          ? `public, max-age=${Math.floor(options.ageSec) + remaining}`
+          : "no-store"
       );
     } else {
       headers.set("cdn-cache-control", meta.cdnCc);
@@ -490,6 +642,7 @@ export function presentR2PublicObject(
   if (meta.location) headers.set("location", meta.location);
   if (meta.csp) headers.set("content-security-policy", meta.csp);
   if (meta.nosniff) headers.set("x-content-type-options", meta.nosniff);
+  restoreCorsHeaders(headers, meta);
   headers.set("age", String(Math.max(0, Math.floor(options.ageSec))));
   headers.set(options.headerName, options.storeStatus);
 
@@ -506,11 +659,11 @@ export function presentR2PublicObject(
 }
 
 /** Persist a public HTML or API `Response` into R2 with OOM body-size guards and `contentHash` skip-write checks. */
-export async function writeR2PublicObject(
+export function writeR2PublicObject(
   bucket: R2BucketLike,
   r2Key: string,
   response: Response,
-  policy: EdgePolicy,
+  route: EdgePolicy,
   options: {
     defaultContentType: string;
     preserveApiHeaders?: boolean;
@@ -525,21 +678,37 @@ export async function writeR2PublicObject(
     onRevalidated?: (event: R2RevalidationEvent) => void | Promise<void>;
   }
 ): Promise<R2RevalidationEvent | null> {
+  return commitR2PublicObject(bucket, r2Key, response, route, options);
+}
+
+/** Internal store fills capture a generation before the render, not after it. */
+export async function commitR2PublicObject(
+  bucket: R2BucketLike,
+  r2Key: string,
+  response: Response,
+  route: EdgePolicy,
+  options: Parameters<typeof writeR2PublicObject>[4] & {
+    current?: () => boolean;
+    freshUntil?: number;
+  }
+): Promise<R2RevalidationEvent | null> {
   try {
+    const policy = responsePolicy(response.headers, route);
     if (!allowsPublicPolicy(policy) || !isPubliclyStorableResponse(response)) {
       void response.body?.cancel().catch(() => {});
       return null;
     }
     const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_R2_BODY_BYTES;
     const bodyBytes = await readResponseBytesBounded(response, maxBytes);
-    if (!bodyBytes) return null;
+    if (!bodyBytes || options.current?.() === false) return null;
     const contentType =
       response.headers.get("content-type") ?? options.defaultContentType;
     const cacheTag = response.headers.get("cache-tag");
     const tagList = parseCsvTags(cacheTag);
     const store = options.tagStore ?? bucket;
     const cachedAt =
-      options.cachedAtMs ?? getFreshCacheTimestamp(tagList, store || null);
+      (options.cachedAtMs ?? getFreshCacheTimestamp(tagList, store || null)) -
+      upstreamAge(response.headers) * 1000;
     if (
       store &&
       evaluateIsolateTagStateSync(tagList, cachedAt, undefined, store) !==
@@ -554,11 +723,10 @@ export async function writeR2PublicObject(
     const etag = response.headers.get("etag");
     const csp = response.headers.get("content-security-policy");
     const nosniff = response.headers.get("x-content-type-options");
+    const cors = corsMetadata(response.headers);
     const browserCc = response.headers.get("cache-control") ?? policy.browser;
     const cdnCc =
-      (options.preserveApiHeaders
-        ? response.headers.get("cloudflare-cdn-cache-control")
-        : null) ??
+      response.headers.get("cloudflare-cdn-cache-control") ??
       response.headers.get("cdn-cache-control") ??
       formatCdnPolicy(policy);
     // Identical bytes with a new redirect target, lifetime or security policy
@@ -578,6 +746,7 @@ export async function writeR2PublicObject(
         policy.freshSec,
         policy.staleSec,
         policy.staleIfErrorSec,
+        ...Object.entries(cors),
       ]),
       bodyBytes
     );
@@ -592,8 +761,10 @@ export async function writeR2PublicObject(
     // all PoPs stop rebuilding; callers use `changed: false` to suppress purges.
     if (
       !changed &&
-      options.isStillFresh &&
-      options.skipWriteIfUnchangedWhenFresh
+      options.skipWriteIfUnchangedWhenFresh &&
+      (options.freshUntil === undefined
+        ? options.isStillFresh
+        : Date.now() < options.freshUntil)
     ) {
       const event: R2RevalidationEvent = {
         key: r2Key,
@@ -616,6 +787,7 @@ export async function writeR2PublicObject(
       contentHash,
       browserCc,
       cdnCc,
+      ...cors,
     };
     if (cacheTag) customMetadata.cacheTag = cacheTag;
     if (location) customMetadata.location = location;

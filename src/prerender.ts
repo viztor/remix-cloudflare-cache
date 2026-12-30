@@ -3,6 +3,14 @@
  * pre-rendered HTML snapshots (`public/__prerender/<variant>/<path>.html`).
  */
 
+import { planDirectAssets, type DirectAssetsOptions } from "./direct-assets.ts";
+import {
+  hasCredentials,
+  isDocumentSnapshotRequest,
+  isHtmlContentType,
+  isPublicSnapshot,
+} from "./http-utils.ts";
+
 export {
   buildPrerenderAssetPath,
   buildStaticFrameAssetPath,
@@ -23,13 +31,13 @@ import {
 /** Default bounded worker-pool concurrency for `prerenderStaticRoutes`. */
 export const DEFAULT_PRERENDER_CONCURRENCY = 16;
 
-/** Cloudflare Workers Static Assets hard maximum file count per deployment. */
+/** Cloudflare Workers Static Assets Free plan file count limit per deployment. */
 export const CLOUDFLARE_MAX_STATIC_ASSETS = 20_000;
 /** Cloudflare Workers Static Assets hard maximum single-file size (25 MiB). */
 export const CLOUDFLARE_MAX_STATIC_ASSET_BYTES = 25 * 1024 * 1024;
-/** Default warning threshold for total static assets (75% of Cloudflare's 20,000 cap). */
+/** Default warning threshold (75% of Cloudflare's 20,000-file Free allowance). */
 export const DEFAULT_PRERENDER_WARN_ASSETS = 15_000;
-/** Default hard fail ceiling leaving 500 files of headroom below Cloudflare's 20,000 cap. */
+/** Default ceiling leaving 500 files of headroom on the Free plan. */
 export const DEFAULT_PRERENDER_MAX_ASSETS = 19_500;
 
 const PROTECTED_STATIC_ROOT_ENTRIES = new Set([
@@ -51,7 +59,7 @@ export type StaticFramePrerenderSpec = {
   outDir?: string;
   /** Optional URL/directory prefix. Defaults to `"/_frames"`. */
   prefix?: string;
-  /** Optional custom request builder (automatically includes `X-Remix-Frame: true` & `X-Remix-Target`). */
+  /** Anonymous full GET. The builder always sets the frame header and declared target. */
   createRequest?: (routePath: string, target: string) => Request;
 };
 
@@ -71,7 +79,7 @@ export type PrerenderVariant<TVariant = unknown> = {
   origin?: string;
   /** Optional static headers or per-route header builder used when `createRequest` is omitted. */
   headers?: PrerenderVariantHeadersInput;
-  /** Variant-specific request builder (sets host, headers, locale prefix, etc.). Optional when `origin`/`headers` suffice. */
+  /** Build an anonymous full GET for this variant. Optional when `origin`/`headers` suffice. */
   createRequest?: (routePath: string) => Request;
   /** Optional metadata for logging. */
   meta?: TVariant;
@@ -82,7 +90,7 @@ export type StaticAssetsBudgetOptions = {
   dir: string;
   /** Emit a warning once total files reach this count. Defaults to `15_000`. */
   warnAtFiles?: number;
-  /** Hard file count ceiling before failing. Defaults to `19_500` (500-file headroom below Cloudflare's `20_000` cap). */
+  /** Hard file count ceiling. Defaults to `19_500` (500-file headroom on Free). */
   maxFiles?: number;
   /** Hard per-file byte ceiling. Defaults to `25 * 1024 * 1024` (Cloudflare's 25 MiB limit). */
   maxFileBytes?: number;
@@ -140,9 +148,9 @@ export type PrerenderHtmlValidationContext = {
 export type PrerenderStaticRoutesOptions = {
   /**
    * Root Static Assets directory (e.g. `"dist/client"` or `"public"`).
-   * When provided, snapshots write into `<assetsDir>/<prefix>` (cleaning ONLY
-   * that prefix directory and never your client JS/CSS assets), `staticFrames`
-   * write into `<assetsDir>/_frames`, and `budget.assetsRootDir` defaults to `assetsDir`.
+   * Snapshots default to `<assetsDir>/<prefix>` and static frames to
+   * `<assetsDir>/_frames/<target>`. Reserve these directories for generated
+   * output. `budget.assetsRootDir` defaults to `assetsDir`.
    */
   assetsDir?: string;
   /**
@@ -152,13 +160,17 @@ export type PrerenderStaticRoutesOptions = {
   outDir?: string;
   prefix?: string;
   variants: readonly PrerenderVariant[];
+  /** Emit exact _redirects 200 rewrites for immutable public documents, bypassing all Worker logic. */
+  directAssets?: DirectAssetsOptions;
   /** Optional Pattern B static `<Frame>` targets to prerender as `/_frames/<target>/<path>/index.html`. */
   staticFrames?: readonly StaticFramePrerenderSpec[];
+  /** Return publicly reusable `200 text/html` without cookies or credential-dependent variants. */
   render: (request: Request) => Promise<Response> | Response;
+  /** Clean generated directories before rendering. With `false`, failed routes still lose their old files. */
   cleanOutDir?: boolean;
   /** Bounded concurrent `render(request)` worker count. Defaults to `16`. */
   concurrency?: number;
-  /** Require rendered HTML to include `<!DOCTYPE html` or `<html`. Defaults to `false`. */
+  /** Require documents (not frame fragments) to include `<!DOCTYPE html` or `<html`. Defaults to `false`. */
   requireHtmlEnvelope?: boolean;
   /** Fail routes whose rendered HTML contains any of these substrings (e.g. stale fallback script tags). */
   disallowSubstrings?: readonly string[];
@@ -201,6 +213,34 @@ function resolveVariantRoutes(variant: PrerenderVariant): readonly string[] {
   return variant.routes ?? variant.paths ?? [];
 }
 
+function snapshotPrefix(prefix: string): string {
+  const clean = prefix.replace(/\/+$/, "");
+  if (
+    !clean ||
+    clean.includes("\\") ||
+    clean.split("/").some((part) => part === "." || part === "..")
+  ) {
+    throw new Error(`Unsafe snapshot asset prefix: "${prefix}"`);
+  }
+  return clean;
+}
+
+function buildFrameRequest(
+  spec: StaticFramePrerenderSpec,
+  origin: string,
+  route: string
+): Request {
+  const custom = spec.createRequest?.(route, spec.target);
+  const headers = new Headers(custom?.headers);
+  if (!headers.has("accept")) headers.set("accept", "text/html");
+  headers.set("x-remix-frame", "true");
+  headers.set("x-remix-target", spec.target);
+  return new Request(
+    custom ?? `${origin}${route.startsWith("/") ? route : `/${route}`}`,
+    { headers }
+  );
+}
+
 function buildVariantRequest(
   variant: PrerenderVariant,
   routePath: string
@@ -237,8 +277,7 @@ class PrerenderBudgetExceededError extends Error {
 }
 
 /**
- * Audit a built Cloudflare Static Assets directory against Cloudflare's
- * deployment limits (`20,000` files / `25 MiB` per single file).
+ * Audit a built Static Assets directory (20,000 files on Free, 100,000 on Paid; 25 MiB each).
  *
  * Uses dynamic `node:fs/promises` + `node:path` imports so `prerender.ts`
  * stays safe to import in Cloudflare Workers bundles for path helpers alone.
@@ -280,6 +319,16 @@ export async function auditStaticAssetsBudget(
       throw error;
     }
     for (const entry of entries) {
+      // Root router metadata isn't uploaded as a file. Counting it would
+      // make a second audit fail after direct rewrites have been published.
+      if (
+        dir === rootDir &&
+        (entry.name === "_redirects" ||
+          entry.name === "_headers" ||
+          entry.name === ".assetsignore") &&
+        entry.isFile()
+      )
+        continue;
       const fullPath = pathMod.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (ignoreDirs.has(entry.name)) continue;
@@ -313,10 +362,10 @@ export async function auditStaticAssetsBudget(
 
   if (totalFiles > maxFiles) {
     errors.push(
-      `Static assets budget exceeded in ${rootDir}: ${totalFiles} files > maxFiles (${maxFiles}; Cloudflare Workers Static Assets hard limit is ${CLOUDFLARE_MAX_STATIC_ASSETS}). Move long-tail slugs from Tier 1 prerendering to Tier 2 R2/Edge ISR.`
+      `Static assets budget exceeded in ${rootDir}: ${totalFiles} files > maxFiles (${maxFiles}). Move long-tail slugs from Tier 1 prerendering to Tier 2 R2/Edge ISR.`
     );
   } else if (totalFiles >= warnAtFiles) {
-    const msg = `Static assets budget warning in ${rootDir}: ${totalFiles}/${CLOUDFLARE_MAX_STATIC_ASSETS} files (${utilizationPct}% of Cloudflare's limit; warnAtFiles=${warnAtFiles}, maxFiles=${maxFiles}). Consider keeping long-tail slugs on Tier 2 R2/Edge ISR.`;
+    const msg = `Static assets budget warning in ${rootDir}: ${totalFiles}/${CLOUDFLARE_MAX_STATIC_ASSETS} files (${utilizationPct}% of the Free plan limit; warnAtFiles=${warnAtFiles}, maxFiles=${maxFiles}). Consider keeping long-tail slugs on Tier 2 R2/Edge ISR.`;
     warnings.push(msg);
     options.onWarn?.(msg);
   }
@@ -367,7 +416,7 @@ export async function prerenderStaticRoutes(
   ]);
   const started = Date.now();
   const prefix = options.prefix ?? DEFAULT_PRERENDER_PREFIX;
-  const cleanPrefix = prefix.replace(/\/+$/, "") || DEFAULT_PRERENDER_PREFIX;
+  const cleanPrefix = snapshotPrefix(prefix);
   const prefixSubpath = cleanPrefix.replace(/^\/+/, "");
 
   if (!options.assetsDir && !options.outDir) {
@@ -413,6 +462,19 @@ export async function prerenderStaticRoutes(
   );
   const plannedRoutes = plannedVariantRoutes + plannedFrameRoutes;
 
+  if (
+    options.concurrency !== undefined &&
+    !Number.isFinite(options.concurrency)
+  ) {
+    throw new RangeError("Prerender concurrency must be finite.");
+  }
+  if (
+    budgetEnabled &&
+    (!Number.isFinite(maxFiles) || !Number.isFinite(maxFileBytes))
+  ) {
+    throw new RangeError("Prerender budget limits must be finite.");
+  }
+
   // Fail fast BEFORE rendering if planned static asset count already exceeds Cloudflare's cap
   if (budgetEnabled) {
     const existing = Math.max(
@@ -422,7 +484,7 @@ export async function prerenderStaticRoutes(
     const plannedTotal = existing + plannedRoutes;
     if (plannedTotal > maxFiles) {
       throw new Error(
-        `Prerender static assets budget exceeded before render: ${plannedRoutes} prerender routes + ${existing} existing assets = ${plannedTotal} files > maxFiles (${maxFiles}; Cloudflare hard cap is ${CLOUDFLARE_MAX_STATIC_ASSETS}). Move long-tail slugs to Tier 2 R2/Edge ISR.`
+        `Prerender static assets budget exceeded before render: ${plannedRoutes} prerender routes + ${existing} existing assets = ${plannedTotal} files > maxFiles (${maxFiles}). Move long-tail slugs to Tier 2 R2/Edge ISR.`
       );
     }
     if (plannedTotal >= warnAtFiles) {
@@ -470,31 +532,63 @@ export async function prerenderStaticRoutes(
         }
       }
     }
-    await rm(prerenderOutDir, { recursive: true, force: true });
   }
-  await mkdir(prerenderOutDir, { recursive: true });
 
-  type PrerenderTask =
+  type PrerenderTask = {
+    route: string;
+    assetPath: string;
+    filePath: string;
+  } & (
     | {
         kind: "variant";
         variant: PrerenderVariant;
         variantPath: string;
-        route: string;
       }
     | {
         kind: "frame";
         frameSpec: StaticFramePrerenderSpec;
-        framePrefix: string;
-        frameBaseDir: string;
         origin: string;
-        route: string;
-      };
+      }
+  );
 
   const tasks: PrerenderTask[] = [];
+  const outputDirs = new Set([prerenderOutDir]);
+  const destinations = new Set<string>();
+  // Resolve every output before cleanup. Concurrent writes to e.g. / and
+  // /index would otherwise nondeterministically overwrite the same file.
+  const plan = (task: PrerenderTask) => {
+    // Direct rewrites must never pick up another variant's bytes on a
+    // case-insensitive build filesystem, even if CI runs on Linux.
+    const destination = options.directAssets
+      ? task.filePath.toLowerCase()
+      : task.filePath;
+    if (destinations.has(destination)) {
+      throw new Error(
+        `Duplicate snapshot output for ${task.route}: ${task.assetPath}`
+      );
+    }
+    destinations.add(destination);
+    tasks.push(task);
+  };
   for (const variant of options.variants) {
     const variantPath = variant.variantPath ?? "";
     for (const route of resolveVariantRoutes(variant)) {
-      tasks.push({ kind: "variant", variant, variantPath, route });
+      const assetPath = buildPrerenderAssetPath(
+        variantPath,
+        route,
+        cleanPrefix
+      );
+      plan({
+        kind: "variant",
+        variant,
+        variantPath,
+        route,
+        assetPath,
+        filePath: pathMod.join(
+          prerenderOutDir,
+          assetPath.slice(cleanPrefix.length + 1)
+        ),
+      });
     }
   }
 
@@ -505,9 +599,9 @@ export async function prerenderStaticRoutes(
       : prerenderOutDir);
 
   for (const frameSpec of options.staticFrames ?? []) {
-    const framePrefix = (
+    const framePrefix = snapshotPrefix(
       frameSpec.prefix ?? DEFAULT_STATIC_FRAMES_PREFIX
-    ).replace(/\/+$/, "");
+    );
     const frameBaseDir = frameSpec.outDir
       ? pathMod.resolve(frameSpec.outDir)
       : defaultFrameRoot;
@@ -516,26 +610,63 @@ export async function prerenderStaticRoutes(
       ""
     );
 
-    if (options.cleanOutDir !== false) {
-      const targetDir = pathMod.join(
+    if (!frameSpec.target.trim()) {
+      throw new Error("Static frames require a named target.");
+    }
+    outputDirs.add(
+      pathMod.join(
         frameBaseDir,
         framePrefix.replace(/^\/+/, ""),
         encodePrerenderTarget(frameSpec.target)
-      );
-      await rm(targetDir, { recursive: true, force: true });
-    }
+      )
+    );
 
     for (const route of frameSpec.routes) {
-      tasks.push({
+      const assetPath = buildStaticFrameAssetPath(
+        frameSpec.target,
+        route,
+        framePrefix
+      );
+      plan({
         kind: "frame",
         frameSpec,
-        framePrefix,
-        frameBaseDir,
+        assetPath,
+        filePath: pathMod.join(frameBaseDir, assetPath.replace(/^\/+/, "")),
         origin,
         route,
       });
     }
   }
+
+  const directPaths = new Set(options.directAssets?.paths);
+  const standardOutput =
+    resolvedAssetsDir &&
+    prerenderOutDir === pathMod.join(resolvedAssetsDir, prefixSubpath);
+  if (
+    options.directAssets &&
+    (!standardOutput ||
+      options.cleanOutDir === false ||
+      !budgetEnabled ||
+      effectiveAssetsRootDir !== resolvedAssetsDir)
+  ) {
+    throw new Error(
+      "Direct assets require a clean build under assetsDir/<prefix> with the assetsDir budget check enabled."
+    );
+  }
+  const publishDirectAssets = standardOutput
+    ? await planDirectAssets(
+        resolvedAssetsDir,
+        options.directAssets,
+        cleanPrefix,
+        tasks.filter((task) => task.kind === "variant")
+      )
+    : undefined;
+
+  if (options.cleanOutDir !== false) {
+    for (const dir of outputDirs)
+      await rm(dir, { recursive: true, force: true });
+  }
+  await mkdir(prerenderOutDir, { recursive: true });
 
   const concurrency = Math.max(
     1,
@@ -560,9 +691,11 @@ export async function prerenderStaticRoutes(
 
   const validateRenderedHtml = (
     html: string,
-    ctx: PrerenderHtmlValidationContext
+    ctx: PrerenderHtmlValidationContext,
+    isDocument: boolean
   ): string | null => {
     if (
+      isDocument &&
       options.requireHtmlEnvelope &&
       !/<!doctype\s+html/i.test(html) &&
       !/<html[\s>]/i.test(html)
@@ -599,44 +732,79 @@ export async function prerenderStaticRoutes(
         task.kind === "variant"
           ? task.variantPath
           : `frame:${task.frameSpec.target}`;
+      const { assetPath, filePath } = task;
+      const rejectSnapshot = async (status: number, reason: string) => {
+        // Incremental builds must withdraw old copies even on a failed render.
+        if (options.cleanOutDir === false) await rm(filePath, { force: true });
+        failures.push({
+          variantPath: labelVariant,
+          route: task.route,
+          status,
+          reason,
+        });
+        skipped += 1;
+      };
 
       try {
         const request =
           task.kind === "variant"
             ? buildVariantRequest(task.variant, task.route)
-            : task.frameSpec.createRequest
-              ? task.frameSpec.createRequest(task.route, task.frameSpec.target)
-              : new Request(
-                  `${task.origin}${task.route.startsWith("/") ? task.route : `/${task.route}`}`,
-                  {
-                    method: "GET",
-                    headers: {
-                      Accept: "text/html",
-                      "X-Remix-Frame": "true",
-                      "X-Remix-Target": task.frameSpec.target,
-                    },
-                  }
-                );
+            : buildFrameRequest(task.frameSpec, task.origin, task.route);
 
-        const response = await Promise.resolve(options.render(request));
-        if (response.status !== 200) {
-          await response.body?.cancel();
-          failures.push({
-            variantPath: labelVariant,
-            route: task.route,
-            status: response.status,
-            reason: `HTTP ${response.status}`,
-          });
-          skipped += 1;
+        const direct = task.kind === "variant" && directPaths.has(task.route);
+        const url = new URL(request.url);
+        if (direct && (url.search || url.pathname !== task.route)) {
+          await rejectSnapshot(
+            400,
+            "direct asset request must match the exact public path without a query"
+          );
+          continue;
+        }
+        if (
+          request.method !== "GET" ||
+          hasCredentials(request.headers) ||
+          request.headers.has("range")
+        ) {
+          await rejectSnapshot(
+            400,
+            "snapshots require an anonymous, full GET request"
+          );
           continue;
         }
 
-        const contentType = (
-          response.headers.get("content-type") ?? ""
-        ).toLowerCase();
-        if (!contentType.includes("text/html")) {
-          await response.body?.cancel();
-          skipped += 1;
+        if (
+          task.kind === "variant" &&
+          !isDocumentSnapshotRequest(url.pathname, request.headers)
+        ) {
+          await rejectSnapshot(
+            400,
+            "expected a document request, not a frame or data request"
+          );
+          continue;
+        }
+
+        const response = await options.render(request);
+
+        if (
+          !isPublicSnapshot(response) ||
+          (direct &&
+            (response.redirected ||
+              response.headers
+                .get("vary")
+                ?.split(",")
+                .some(
+                  (field) => field.trim().toLowerCase() !== "accept-encoding"
+                )))
+        ) {
+          void response.body?.cancel().catch(() => {});
+          await rejectSnapshot(
+            response.status,
+            response.status !== 200
+              ? `HTTP ${response.status}`
+              : !isHtmlContentType(response.headers)
+                ? "expected text/html"
+                : "response does not permit shared storage"
+          );
           continue;
         }
 
@@ -655,60 +823,33 @@ export async function prerenderStaticRoutes(
           );
         }
 
-        const assetPath =
-          task.kind === "variant"
-            ? buildPrerenderAssetPath(task.variantPath, task.route, cleanPrefix)
-            : buildStaticFrameAssetPath(
-                task.frameSpec.target,
-                task.route,
-                task.framePrefix
-              );
-
-        const validationError = validateRenderedHtml(html, {
-          variantPath: labelVariant,
-          route: task.route,
-          assetPath,
-        });
-        if (validationError) {
-          failures.push({
+        const validationError = validateRenderedHtml(
+          html,
+          {
             variantPath: labelVariant,
             route: task.route,
-            status: 200,
-            reason: validationError,
-          });
-          skipped += 1;
+            assetPath,
+          },
+          task.kind === "variant"
+        );
+        if (validationError) {
+          await rejectSnapshot(response.status, validationError);
           continue;
         }
-
-        const filePath =
-          task.kind === "variant"
-            ? pathMod.join(
-                prerenderOutDir,
-                assetPath.slice(cleanPrefix.length + 1)
-              )
-            : pathMod.join(task.frameBaseDir, assetPath.replace(/^\/+/, ""));
 
         await ensureParentDir(filePath);
         await writeFile(filePath, html, "utf8");
         built += 1;
         bytes += fileBytes;
       } catch (error) {
-        if (error instanceof PrerenderBudgetExceededError) {
-          fatalError = error;
-          return;
-        }
-        if (options.failOnRouteError) {
-          const msg = error instanceof Error ? error.message : String(error);
-          failures.push({
-            variantPath: labelVariant,
-            route: task.route,
-            status: 500,
-            reason: msg,
-          });
-          skipped += 1;
+        const msg = error instanceof Error ? error.message : String(error);
+        await rejectSnapshot(500, msg);
+        if (
+          options.failOnRouteError &&
+          !(error instanceof PrerenderBudgetExceededError)
+        )
           continue;
-        }
-        fatalError = error;
+        fatalError = error ?? new Error(msg);
         return;
       }
     }
@@ -726,7 +867,10 @@ export async function prerenderStaticRoutes(
         );
   }
 
-  if (options.failOnRouteError && failures.length > 0) {
+  if (
+    failures.length > 0 &&
+    (options.failOnRouteError || failures.some((f) => directPaths.has(f.route)))
+  ) {
     const details = failures
       .slice(0, 20)
       .map((f) => {
@@ -753,6 +897,9 @@ export async function prerenderStaticRoutes(
       if (!warnings.includes(w)) warnings.push(w);
     }
   }
+  // _redirects is router metadata, not a deployed asset. Never activate the
+  // public mappings if the final directory scan failed.
+  await publishDirectAssets?.();
 
   return {
     built,

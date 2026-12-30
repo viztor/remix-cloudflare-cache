@@ -20,7 +20,9 @@ import {
   fromHeaderTag,
   hasCredentials,
   matchesIfNoneMatch,
+  parseCacheDurations,
   parseCsvTags,
+  upstreamAge,
 } from "./http-utils.ts";
 import {
   isL1CacheAdapter,
@@ -212,19 +214,12 @@ function extractCacheableTtlSec(
     res.headers.get("cdn-cache-control") ??
     res.headers.get("cache-control");
   if (!effective) return null;
-  const lower = effective.toLowerCase();
-  if (lower.includes("no-store") || lower.includes("private")) {
-    return null;
-  }
-  const sMax = /(?:^|,|\s)s-maxage=(\d+)/.exec(lower);
-  const max = /(?:^|,|\s)max-age=(\d+)/.exec(lower);
-  const parsedSec = sMax ? Number(sMax[1]) : max ? Number(max[1]) : 0;
+  const parsedSec = parseCacheDurations(effective).maxAge;
   if (!Number.isFinite(parsedSec) || parsedSec <= 0) {
     return null;
   }
   // A shared intermediary may have already consumed most of max-age.
-  const age = Math.max(0, Number(res.headers.get("age")) || 0);
-  const remaining = Math.floor(parsedSec - age);
+  const remaining = Math.floor(parsedSec - upstreamAge(res.headers));
   return remaining > 0 ? Math.min(maxTtlSec, remaining) : null;
 }
 
@@ -259,8 +254,7 @@ function makeGatewayRecordResponse(
     headers.set(headerName, status);
   }
   const elapsed = Math.floor((Date.now() - record.storedAt) / 1000);
-  if (elapsed > 0)
-    headers.set("age", String(elapsed + (Number(headers.get("age")) || 0)));
+  if (elapsed > 0) headers.set("age", String(elapsed + upstreamAge(headers)));
   const canReturn304 =
     !isPrivateOutward &&
     record.status === 200 &&
