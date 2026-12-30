@@ -7,6 +7,21 @@ status: note
 
 See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationale behind these changes.
 
+## [0.5.0]
+
+Stable release of the component caching, static delivery and redirect-safety work tested in the `0.5.0-rc` releases.
+
+### Added
+
+- Scoped component caching with `cachedComponent` and `cachedLoader`, shared value tiers for rendered fragments and loaders, and isolated authenticated frames.
+- Static delivery policies through `staticDelivery`: asset-first prerendered documents, immutable and SWR storage strategies, and guarded stale snapshot refreshes through R2.
+- Cost estimation and D1 usage helpers for comparing direct assets, gateway requests and cached loopbacks.
+- Automated npm publication with provenance and GitHub Releases through the Release workflow.
+
+### Fixed
+
+- Fixed redirect loops in cached HTML, API, middleware and frame requests. Worker entrypoints now stop at the first response instead of following `Location` with the source URL's `cf.cacheKey`. Applications can remove their manual redirect wrappers after upgrading.
+
 ## [0.5.0-rc.2]
 
 - Updated package metadata and documentation links for the renamed `viztor/remix-cloudflare-cache` repository.

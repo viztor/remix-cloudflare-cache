@@ -7,7 +7,7 @@ status: note
 
 Cache Remix 3 responses, rendered HTML fragments, data loaders and outbound HTTP requests on Cloudflare Workers. The data and HTTP helpers also run on Node.
 
-Start with the [cache strategy and layer specification](./docs/CACHE_STRATEGY.md) for dispatch order, sharing scopes, storage defaults, invalidation and measured costs. For component caching, static delivery and the cached redirect fix, use `remix-cloudflare-cache@0.5.0-rc.2` or pack the checkout as described in [[BUILD_AND_DEPLOY]].
+Start with the [cache strategy and layer specification](./docs/CACHE_STRATEGY.md) for dispatch order, sharing scopes, storage defaults, invalidation and measured costs. For component caching, static delivery and the cached redirect fix, use `remix-cloudflare-cache@0.5.0` or pack the checkout as described in [[BUILD_AND_DEPLOY]].
 
 ## Install and run
 
