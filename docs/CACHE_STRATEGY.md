@@ -10,7 +10,7 @@ aliases: [Cache layer specification]
 **Choose the largest unit that every intended reader can safely reuse.** For a public catalog with a personal saved count, start with a static document and a lazy, authenticated frame. If the first response must contain the count, render a private page and reuse its public heading and per-user count separately. If only the database query is expensive, cache the query and render the markup live.
 
 > [!info] Scope
-> This is the implementation contract for `0.5.0`. The [README](../README.md) lists entrypoints. [[CLOUDFLARE_CACHING_DEEP_DIVE]] surveys platform services, including optional services outside the default request path. [[STATIC_DELIVERY_AND_COST]] explains operation counts and pricing.
+> This is the implementation contract for the current `remix-cloudflare-cache` release. The [README](../README.md) lists entrypoints. [[CLOUDFLARE_CACHING_DEEP_DIVE]] surveys platform services, including optional services outside the default request path. [[STATIC_DELIVERY_AND_COST]] explains operation counts and pricing.
 
 ## 1. Layers: what can be reused?
 

@@ -304,9 +304,27 @@ function normalizeForCheck(md) {
     .trim();
 }
 
+const README_PATH = path.join(PKG_ROOT, "README.md");
+const REPO_URL = (manifest.repository?.url ?? "")
+  .replace(/^git\+/, "")
+  .replace(/\.git$/, "");
+const README_REPO_PREFIXES = [
+  `${REPO_URL}/blob/main/`,
+  `${REPO_URL}/tree/main/`,
+];
+
+async function pathExists(resolved) {
+  try {
+    await stat(resolved);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function validateMarkdownLinks() {
   const mdFiles = [
-    path.join(PKG_ROOT, "README.md"),
+    README_PATH,
     path.join(PKG_ROOT, "CHANGELOG.md"),
     ...(await readdir(DOCS_DIR))
       .filter((f) => f.endsWith(".md"))
@@ -321,26 +339,102 @@ async function validateMarkdownLinks() {
     let match = linkRe.exec(content);
     while (match) {
       const target = match[1].trim();
+      let resolved = null;
       if (
         target &&
         !target.startsWith("http://") &&
         !target.startsWith("https://") &&
         !target.startsWith("mailto:")
       ) {
-        const resolved = path.resolve(path.dirname(filePath), target);
-        try {
-          await stat(resolved);
-        } catch {
-          broken.push(
-            `${path.relative(PKG_ROOT, filePath)} -> ${target} (missing)`
-          );
+        resolved = path.resolve(path.dirname(filePath), target);
+      } else {
+        const prefix = README_REPO_PREFIXES.find((p) => target.startsWith(p));
+        if (prefix && REPO_URL) {
+          const repoPath = decodeURIComponent(target.slice(prefix.length));
+          resolved = path.resolve(PKG_ROOT, repoPath);
         }
+      }
+      if (resolved && !(await pathExists(resolved))) {
+        broken.push(
+          `${path.relative(PKG_ROOT, filePath)} -> ${target} (missing)`
+        );
       }
       match = linkRe.exec(content);
     }
   }
 
   return broken;
+}
+
+async function validateReadme() {
+  const errors = [];
+  const content = await readFile(README_PATH, "utf8");
+  const report = (message) => errors.push(`README.md -> ${message}`);
+
+  if (/^---\r?\n/.test(content)) {
+    report("YAML frontmatter renders as text on npm; start with the title");
+  }
+  const proseAndTables = content
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]*`/g, "");
+  if (/\[\[[^\]]+\]\]/.test(proseAndTables)) {
+    report("Obsidian wikilinks do not render on npm; use Markdown links");
+  }
+  if (/^>\s*\[![A-Za-z]+\]/m.test(proseAndTables)) {
+    report("Obsidian callout syntax does not render on npm; use a blockquote");
+  }
+  const fences = content
+    .split("\n")
+    .filter((line) => /^\s*(`{3,}|~{3,})/.test(line));
+  if (fences.length % 2 !== 0) {
+    report("unbalanced fenced code blocks");
+  }
+
+  const linkRe = /\[[^\]]+\]\(([^)]+)\)/g;
+  let match = linkRe.exec(content);
+  while (match) {
+    const href = match[1].trim();
+    if (
+      href &&
+      !href.startsWith("#") &&
+      !href.startsWith("http://") &&
+      !href.startsWith("https://") &&
+      !href.startsWith("mailto:")
+    ) {
+      report(
+        `relative link "${href}" can 404 on npm; use an absolute GitHub URL`
+      );
+    }
+    match = linkRe.exec(content);
+  }
+
+  const subpathsSection = content
+    .split(/^## Package subpaths\s*$/m)[1]
+    ?.split(/^## /m)[0];
+  if (!subpathsSection) {
+    report("missing Package subpaths section");
+  } else {
+    const listed = new Set(
+      [...subpathsSection.matchAll(/^\| `([^`]+)` \|/gm)].map((m) => m[1])
+    );
+    for (const key of Object.keys(manifest.exports)) {
+      const specifier = manifest.name + key.slice(1);
+      if (!listed.has(specifier)) {
+        report(`Package subpaths table is missing ${specifier}`);
+      }
+    }
+  }
+
+  const examples = (await readdir(EXAMPLES_DIR))
+    .filter((file) => file.endsWith(".ts"))
+    .sort();
+  for (const example of examples) {
+    if (!content.includes(`/examples/${example}`)) {
+      report(`Runnable examples section is missing ${example}`);
+    }
+  }
+
+  return errors;
 }
 
 const generated = await buildApiReferenceMarkdown();
@@ -362,10 +456,13 @@ if (checkOnly) {
   await writeFile(API_REF_PATH, generated, "utf8");
 }
 
-const brokenLinks = await validateMarkdownLinks();
-if (brokenLinks.length > 0) {
-  console.error("docs: broken relative links found:");
-  for (const b of brokenLinks) console.error(`  - ${b}`);
+const documentationErrors = [
+  ...(await validateMarkdownLinks()),
+  ...(await validateReadme()),
+];
+if (documentationErrors.length > 0) {
+  console.error("docs: documentation validation failed:");
+  for (const error of documentationErrors) console.error(`  - ${error}`);
   process.exit(1);
 }
 
