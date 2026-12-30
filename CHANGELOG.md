@@ -9,6 +9,14 @@ See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationa
 
 ## [0.5.0-rc.1]
 
+### Added
+
+- Scoped component caching with `cachedComponent` and `cachedLoader`, shared value tiers for rendered fragments and loaders, and isolated authenticated frames.
+- Static delivery policies through `staticDelivery`: asset-first prerendered documents, immutable and SWR storage strategies, and guarded stale snapshot refreshes through R2.
+- Cost estimation and D1 usage helpers for comparing direct assets, gateway requests and cached loopbacks.
+
+### Fixed
+
 - Fixed redirect loops in cached HTML, API, middleware and frame requests. Worker entrypoints now stop at the first response instead of following `Location` with the source URL's `cf.cacheKey`. Applications can remove their manual redirect wrappers after upgrading.
 
 ## [0.5.0-rc.0]

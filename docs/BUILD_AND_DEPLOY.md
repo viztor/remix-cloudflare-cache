@@ -270,7 +270,25 @@ export default defineCfRemixCacheConfig(
 
 ---
 
-## 5. Package Scripts & Documentation Build
+## 5. Releases
+
+Pushing a version bump to `main` runs the [Release workflow](../.github/workflows/release.yml), which can also be started from **Actions → Release → Run workflow**. No release tag has to be pushed by hand.
+
+To release a version:
+
+1. Set the new semver version in `package.json`.
+2. Add a matching `## [<version>]` section to [CHANGELOG.md](../CHANGELOG.md). The workflow reads its Markdown as the release notes and fails if the section is missing or empty.
+3. Merge the change to `main`. The workflow runs the checks, tests and package build before publishing to npm and creating the GitHub Release.
+
+Prereleases publish under the `next` dist-tag and are marked as GitHub prereleases. Stable versions publish under `latest`. The workflow reads `package.json` and the registry before doing any work: if that version is already on npm, it skips publication and only ensures the GitHub Release exists. It also skips an existing release, so reruns do not duplicate a release.
+
+Publication uses [npm trusted publishing](https://docs.npmjs.com/trusted-publishers) through GitHub OIDC from the `release.yml` workflow. No long-lived `NPM_TOKEN` is stored in GitHub. The first release after adding a trusted publisher validates the connection; npm expires an unvalidated configuration after two days.
+
+Preview the extracted notes locally with `node scripts/release-notes.mjs`.
+
+---
+
+## 6. Package Scripts & Documentation Build
 
 Run these from the repository root. For development, use Node 22.19+, 24.11+ or 26+ on a supported release line. `pnpm install` supplies Vite+ locally.
 
@@ -289,7 +307,7 @@ Run these from the repository root. For development, use Node 22.19+, 24.11+ or 
 
 ---
 
-## 6. Post-Deploy Production Verification Checklist
+## 7. Post-Deploy Production Verification Checklist
 
 After deploying, verify every layer with `curl -sS -D - -o /dev/null`:
 

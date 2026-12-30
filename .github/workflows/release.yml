@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Read package version and release notes
+        id: release
+        run: node scripts/release-notes.mjs --github --output-dir "$RUNNER_TEMP/release"
+
+      - name: Check whether this version is already on npm
+        id: registry
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.release.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${PACKAGE_NAME}@${PACKAGE_VERSION} is already published; skipping npm publish."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.registry.outputs.published != 'true'
+        run: pnpm install --frozen-lockfile
+
+      - if: steps.registry.outputs.published != 'true'
+        run: pnpm run check
+
+      - if: steps.registry.outputs.published != 'true'
+        run: pnpm run docs:check
+
+      - if: steps.registry.outputs.published != 'true'
+        run: pnpm test
+
+      - name: Build and publish with npm trusted publishing
+        id: publish
+        if: steps.registry.outputs.published != 'true'
+        env:
+          DIST_TAG: ${{ steps.release.outputs.dist_tag }}
+        run: |
+          pnpm run build
+          npm publish --access public --tag "$DIST_TAG" --provenance --ignore-scripts
+
+      - name: Create GitHub release
+        if: success() && (steps.registry.outputs.published == 'true' || steps.publish.outcome == 'success')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          NAME: ${{ steps.release.outputs.name }}
+          VERSION: ${{ steps.release.outputs.version }}
+          PRERELEASE: ${{ steps.release.outputs.prerelease }}
+          NOTES_PATH: ${{ steps.release.outputs.notes_path }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub release $TAG already exists."
+            exit 0
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --title "$NAME $VERSION" --notes-file "$NOTES_PATH")
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            args+=("$TAG")
+          else
+            args+=(--target "$GITHUB_SHA" "$TAG")
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
