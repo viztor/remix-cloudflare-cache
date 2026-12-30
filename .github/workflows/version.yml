@@ -38,9 +38,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Create or update the Version Packages pull request
-        uses: changesets/action/version@v2.2.0
+        uses: changesets/action@v2.2.0
         with:
           github-token: ${{ github.token }}
-          script: pnpm exec changeset version --allow-no-changes
+          version-script: pnpm exec changeset version
           commit-message: "Version Packages"
           pr-title: "Version Packages"
