@@ -8,6 +8,9 @@
  *
  *   node scripts/release-notes.mjs --github --output-dir <directory>
  *     Write notes.md and append the GitHub Actions outputs. Requires GITHUB_OUTPUT.
+ *
+ *   node scripts/release-notes.mjs --check-tags < dist-tags.json
+ *     Refuse a version that would move latest or next backwards.
  */
 
 import {
@@ -24,18 +27,40 @@ const semver =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
 function changelogEntry(changelog, version) {
-  const lines = changelog.split(/\r?\n/);
-  const start = lines.findIndex((line) => line.trim() === `## [${version}]`);
-  if (start === -1) {
+  const lines = changelog.replaceAll("\r\n", "\n").split("\n");
+  const headings = [];
+  let fence = null;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker) {
+      if (!fence) {
+        fence = { char: marker[1][0], length: marker[1].length };
+      } else if (
+        marker[1][0] === fence.char &&
+        marker[1].length >= fence.length &&
+        marker[2].trim() === ""
+      ) {
+        fence = null;
+      }
+      continue;
+    }
+    if (!fence && /^##\s/.test(line)) headings.push(index);
+  }
+  const matching = headings.filter((index) => {
+    const heading = /^## \[([^\]]+)\](?:\([^)]*\))?(?:\s+-\s+.+)?\s*$/.exec(
+      lines[index]
+    );
+    return heading?.[1] === version;
+  });
+  if (matching.length === 0) {
     throw new Error(`CHANGELOG.md has no "## [${version}]" section`);
   }
-  let end = lines.length;
-  for (let index = start + 1; index < lines.length; index++) {
-    if (/^##\s/.test(lines[index])) {
-      end = index;
-      break;
-    }
+  if (matching.length > 1) {
+    throw new Error(`CHANGELOG.md has multiple "## [${version}]" sections`);
   }
+  const start = matching[0];
+  const end = headings.find((index) => index > start) ?? lines.length;
   const notes = lines
     .slice(start + 1, end)
     .join("\n")
@@ -44,6 +69,58 @@ function changelogEntry(changelog, version) {
     throw new Error(`CHANGELOG.md section for ${version} is empty`);
   }
   return `${notes}\n`;
+}
+
+function parsedSemver(version) {
+  const match = semver.exec(version);
+  if (!match) throw new Error(`Invalid semver version: ${version}`);
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split(".") : [],
+  };
+}
+
+export function compareSemver(left, right) {
+  const a = parsedSemver(left);
+  const b = parsedSemver(right);
+  for (const part of ["major", "minor", "patch"]) {
+    if (a[part] !== b[part]) return a[part] < b[part] ? -1 : 1;
+  }
+  const noPreA = a.prerelease.length === 0;
+  const noPreB = b.prerelease.length === 0;
+  if (noPreA || noPreB) {
+    if (noPreA === noPreB) return 0;
+    return noPreA ? 1 : -1;
+  }
+  const length = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let index = 0; index < length; index++) {
+    const x = a.prerelease[index];
+    const y = b.prerelease[index];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xNumeric = /^\d+$/.test(x);
+    const yNumeric = /^\d+$/.test(y);
+    if (xNumeric && yNumeric) return Number(x) < Number(y) ? -1 : 1;
+    if (xNumeric !== yNumeric) return xNumeric ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+export function assertSafeDistTag(metadata, distTags) {
+  const blocked = ["latest", ...(metadata.prerelease ? ["next"] : [])];
+  for (const tag of blocked) {
+    const current = distTags?.[tag];
+    if (typeof current !== "string" || !semver.test(current)) continue;
+    if (compareSemver(metadata.version, current) <= 0) {
+      throw new Error(
+        `Refusing to publish ${metadata.name}@${metadata.version} with tag ${metadata.distTag}: npm ${tag} is already ${current}. Bump the package version.`
+      );
+    }
+  }
 }
 
 export function releaseMetadata(manifest, changelog) {
@@ -69,6 +146,11 @@ function main() {
     JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")),
     readFileSync(join(packageRoot, "CHANGELOG.md"), "utf8")
   );
+  if (process.argv.includes("--check-tags")) {
+    const raw = readFileSync(0, "utf8");
+    assertSafeDistTag(metadata, JSON.parse(raw));
+    return;
+  }
   if (!process.argv.includes("--github")) {
     process.stdout.write(metadata.notes);
     return;

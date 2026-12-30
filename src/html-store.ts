@@ -596,7 +596,13 @@ export async function serveHtmlWithStore(
       const staleIfErrorSec = parseR2MetaNumber(meta, "staleIfErrorSec") ?? 0;
       const entryTags = parseCsvTags(meta.cacheTag);
 
-      if (isOnDemand) {
+      if (
+        !Number.isFinite(cachedAt) ||
+        cachedAt <= 0 ||
+        cachedAt > Date.now() + 5_000
+      ) {
+        void existing.body?.cancel();
+      } else if (isOnDemand) {
         void existing.body?.cancel();
         existingMetaForRevalidate = {
           contentHash: meta.contentHash ?? null,

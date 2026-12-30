@@ -1351,7 +1351,9 @@ export function remixCache(
         }
       }
       for (const pathname of paths) {
-        await revalidatePath(pathname);
+        await revalidatePath(pathname, {
+          mode: isHard ? "purge" : "invalidate",
+        });
       }
 
       // 6. Delete exact durable `CacheStorageAdapter` path keys (tags are already invalidated in O(1) via tag-manifest)
@@ -1580,7 +1582,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
     policy.scope ?? (hasExplicitScopeChannels ? "private" : "public");
   const varyByTarget = policy.varyByTarget ?? true;
   const varyByUnnamedFrame = policy.varyByUnnamedFrame ?? false;
-  const staticTags = policy.tags ?? [];
+  const configuredTags = policy.tags ?? [];
   const maxBytes = Math.max(
     1024,
     Math.floor(policy.maxBytes ?? DEFAULT_MAX_STREAM_BYTES)
@@ -1613,6 +1615,7 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
     const reqUrl = context.url ?? new URL(context.request.url);
     const pathname = reqUrl.pathname;
     const requestOrigin = reqUrl.origin;
+    const staticTags = configuredTags;
 
     // Non-GET/HEAD mutations pass through untouched while exposing `context.cache` in `"action"` phase
     if (method !== "GET" && method !== "HEAD") {
@@ -2749,6 +2752,11 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
 
       if (eligibleForStore && keyStr && response.body) {
         headers.set("x-remix-cache", "MISS");
+        // A lazy stream can call noStore() or dispatch an uncached child after
+        // this Response is handed to the client. Keep the first public response
+        // reusable only by the package's own commit path; browsers and external
+        // shared caches must not reuse bytes whose final policy is still open.
+        if (!isEffectivePrivate) appendVaryHeader(headers, "*");
 
         const scopedStream = wrapStreamWithCacheScope(
           response.body,

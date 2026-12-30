@@ -256,13 +256,19 @@ test("Remix #11941 varyByUnnamedFrame:false shares html bucket for unnamed frame
   const r2 = await runtime.fetch(unnamedSoftNav);
   assert.equal(await r2.text(), "<html>page #1</html>");
   assert.equal(renders, 1);
-  assert.equal(r2.headers.get("vary"), null);
+  assert.equal(
+    r2.headers.get("vary"),
+    "X-Remix-Frame, X-Remix-Target, Accept, RSC"
+  );
 
   // 3. Named X-Remix-Target: sidebar isolates into its own "frame" bucket + stamps Vary
   const r3 = await runtime.fetch(namedTargetFrame);
   assert.equal(await r3.text(), "<aside>target=sidebar #2</aside>");
   assert.equal(renders, 2);
-  assert.equal(r3.headers.get("vary"), "X-Remix-Target");
+  assert.equal(
+    r3.headers.get("vary"),
+    "X-Remix-Frame, X-Remix-Target, Accept, RSC"
+  );
   assert.deepEqual(seenFrameHeaders, [null, "true"]);
   assert.deepEqual(seenTargets, [null, "sidebar"]);
 

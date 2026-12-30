@@ -13,17 +13,109 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  meta:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      id-token: write
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.release.outputs.name }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      dist_tag: ${{ steps.release.outputs.dist_tag }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+      published: ${{ steps.registry.outputs.published }}
+      release_commit: ${{ steps.target.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Read package version and release notes
+        id: release
+        run: node scripts/release-notes.mjs --github --output-dir "$RUNNER_TEMP/release"
+
+      - name: Check npm registry state
+        id: registry
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.release.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          set +e
+          found=$(npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" version --registry=https://registry.npmjs.org 2>&1)
+          found_status=$?
+          set -e
+          if [ "$found_status" -eq 0 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${PACKAGE_NAME}@${PACKAGE_VERSION} is already published; skipping npm publish."
+            exit 0
+          elif ! grep -q 'E404' <<< "$found"; then
+            printf '%s\n' "$found" >&2
+            exit "$found_status"
+          fi
+          echo "published=false" >> "$GITHUB_OUTPUT"
+
+          set +e
+          tags=$(npm view "$PACKAGE_NAME" dist-tags --json --registry=https://registry.npmjs.org 2>&1)
+          tags_status=$?
+          set -e
+          if [ "$tags_status" -eq 0 ]; then
+            printf '%s\n' "$tags" | node scripts/release-notes.mjs --check-tags
+          elif ! grep -q 'E404' <<< "$tags"; then
+            printf '%s\n' "$tags" >&2
+            exit "$tags_status"
+          fi
+
+      - name: Find the commit that introduced this version
+        id: target
+        shell: bash
+        env:
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          commit=""
+          while IFS= read -r candidate; do
+            version=$(git show "${candidate}:package.json" | node -e 'const fs=require("node:fs");process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).version)')
+            if [ "$version" != "$PACKAGE_VERSION" ]; then
+              break
+            fi
+            commit="$candidate"
+          done < <(git rev-list --first-parent HEAD -- package.json)
+          if [ -z "$commit" ]; then
+            echo "No commit on main introduces package.json version $PACKAGE_VERSION." >&2
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            tagged=$(git rev-list -n 1 "refs/tags/$TAG")
+            if [ "$tagged" != "$commit" ]; then
+              echo "Tag $TAG points to $tagged, not the version commit $commit." >&2
+              exit 1
+            fi
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Release commit: $commit"
+
+  verify:
+    needs: meta
+    if: needs.meta.outputs.published != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v6
         with:
@@ -31,69 +123,123 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check
+      - run: pnpm run docs:check
+      - run: pnpm test
+
+      - name: Pack the verified npm tarball
+        if: matrix.node == 24
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          pnpm pack --silent --out "$RUNNER_TEMP/release/remix-cloudflare-cache.tgz"
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.node == 24
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/release/remix-cloudflare-cache.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [meta, verify]
+    if: needs.meta.outputs.published != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/release
+
+      - uses: actions/setup-node@v7
+        with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
-      - name: Read package version and release notes
-        id: release
-        run: node scripts/release-notes.mjs --github --output-dir "$RUNNER_TEMP/release"
-
-      - name: Check whether this version is already on npm
-        id: registry
+      - name: Publish the verified tarball with npm trusted publishing
         shell: bash
         env:
-          PACKAGE_NAME: ${{ steps.release.outputs.name }}
-          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+          PACKAGE_VERSION: ${{ needs.meta.outputs.version }}
+          DIST_TAG: ${{ needs.meta.outputs.dist_tag }}
         run: |
-          if npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            echo "${PACKAGE_NAME}@${PACKAGE_VERSION} is already published; skipping npm publish."
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/release/remix-cloudflare-cache.tgz"
+          actual=$(tar -xOzf "$tarball" package/package.json | node -e 'const fs=require("node:fs");process.stdout.write(JSON.parse(fs.readFileSync(0,"utf8")).version)')
+          if [ "$actual" != "$PACKAGE_VERSION" ]; then
+            echo "Tarball version $actual does not match $PACKAGE_VERSION." >&2
+            exit 1
+          fi
+          set +e
+          npm publish "$tarball" --access public --tag "$DIST_TAG" --provenance --ignore-scripts >"$RUNNER_TEMP/publish.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/publish.log"
+          if [ "$status" -ne 0 ]; then
+            if grep -Eq 'EPUBLISHCONFLICT|cannot publish over the previously published versions' "$RUNNER_TEMP/publish.log"; then
+              echo "Version is already on npm; continuing to publish the GitHub release."
+            else
+              exit "$status"
+            fi
           fi
 
-      - if: steps.registry.outputs.published != 'true'
-        run: pnpm install --frozen-lockfile
+  release:
+    needs: [meta, verify, publish]
+    if: |
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      needs.meta.result == 'success' &&
+      (needs.meta.outputs.published == 'true' || needs.publish.result == 'success') &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
-      - if: steps.registry.outputs.published != 'true'
-        run: pnpm run check
-
-      - if: steps.registry.outputs.published != 'true'
-        run: pnpm run docs:check
-
-      - if: steps.registry.outputs.published != 'true'
-        run: pnpm test
-
-      - name: Build and publish with npm trusted publishing
-        id: publish
-        if: steps.registry.outputs.published != 'true'
-        env:
-          DIST_TAG: ${{ steps.release.outputs.dist_tag }}
-        run: |
-          pnpm run build
-          npm publish --access public --tag "$DIST_TAG" --provenance --ignore-scripts
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
 
       - name: Create GitHub release
-        if: success() && (steps.registry.outputs.published == 'true' || steps.publish.outcome == 'success')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag }}
-          NAME: ${{ steps.release.outputs.name }}
-          VERSION: ${{ steps.release.outputs.version }}
-          PRERELEASE: ${{ steps.release.outputs.prerelease }}
-          NOTES_PATH: ${{ steps.release.outputs.notes_path }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          NAME: ${{ needs.meta.outputs.name }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          COMMIT: ${{ needs.meta.outputs.release_commit }}
         run: |
+          set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "GitHub release $TAG already exists."
             exit 0
           fi
-          args=(--repo "$GITHUB_REPOSITORY" --title "$NAME $VERSION" --notes-file "$NOTES_PATH")
+          node scripts/release-notes.mjs > "$RUNNER_TEMP/release-notes.md"
+          args=(--repo "$GITHUB_REPOSITORY" --title "$NAME $VERSION" --notes-file "$RUNNER_TEMP/release-notes.md")
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            tagged=$(git rev-list -n 1 "refs/tags/$TAG")
+            if [ "$tagged" != "$COMMIT" ]; then
+              echo "Tag $TAG points to $tagged, not the release commit $COMMIT." >&2
+              exit 1
+            fi
             args+=("$TAG")
           else
-            args+=(--target "$GITHUB_SHA" "$TAG")
+            args+=(--target "$COMMIT" "$TAG")
           fi
           if [ "$PRERELEASE" = "true" ]; then
             args+=(--prerelease)

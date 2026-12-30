@@ -26,11 +26,15 @@ class CachedRedirect {
     init?: { cf?: { cacheKey?: string }; redirect?: string }
   ) {
     this.calls++;
-    assert.equal(request.url, tracked);
-    assert.equal(init?.cf?.cacheKey, source);
     assert.equal(request.redirect, "manual");
     assert.equal(init?.redirect, "manual");
-    return new Response("moved", {
+    if (request.url === destination) {
+      assert.equal(init?.cf?.cacheKey, destination);
+      return new Response("moved", { status: 200 });
+    }
+    assert.equal(request.url, tracked);
+    assert.equal(init?.cf?.cacheKey, source);
+    return new Response(null, {
       status: this.status,
       headers: { location: destination, "cf-cache-status": "HIT" },
     });
@@ -64,7 +68,7 @@ for (const kind of ["html", "api"] as const) {
       assert.equal(request.redirect, "follow");
       assert.equal(response.status, status);
       assert.equal(response.headers.get("location"), destination);
-      assert.equal(await response.text(), "moved");
+      assert.equal(await response.text(), "");
     }
   });
 }
@@ -90,5 +94,5 @@ test("middleware and streamed frames also stop at the first cached response", as
     fallbackFetch: unexpected,
   });
   assert.equal(await new Response(await resolveFrame(tracked)).text(), "moved");
-  assert.equal(binding.calls, 2);
+  assert.equal(binding.calls, 3);
 });

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { test } from "vite-plus/test";
 
-import { releaseMetadata } from "../scripts/release-notes.mjs";
+import {
+  assertSafeDistTag,
+  compareSemver,
+  releaseMetadata,
+} from "../scripts/release-notes.mjs";
 
 const changelog = `
 # Changelog
@@ -70,6 +76,169 @@ test("a release cannot publish without notes for its exact version", () => {
     () =>
       releaseMetadata({ name: "example-cache", version: "v1.1.0" }, changelog),
     /invalid version/
+  );
+});
+
+test("release notes keep Markdown code blocks that contain level-two headings", () => {
+  const markdown = [
+    "## [2.0.0]",
+    "",
+    "Example configuration:",
+    "",
+    "````md",
+    "```md",
+    "## Not a version boundary",
+    "```",
+    "````",
+    "",
+    "## [1.0.0]",
+    "",
+    "- Previous release.",
+  ].join("\n");
+  const metadata = releaseMetadata(
+    { name: "example-cache", version: "2.0.0" },
+    markdown
+  );
+  assert.match(metadata.notes, /## Not a version boundary/);
+  assert.match(metadata.notes, /Example configuration:/);
+  assert.doesNotMatch(metadata.notes, /Previous release/);
+});
+
+test("the GitHub output mode writes notes and safe step outputs", () => {
+  const root = join(import.meta.dirname, "..");
+  const scratch = mkdtempSync(join(tmpdir(), "release-notes-"));
+  try {
+    const outputPath = join(scratch, "github-output");
+    const notesDir = join(scratch, "release");
+    writeFileSync(outputPath, "");
+    const result = spawnSync(
+      process.execPath,
+      [
+        join(root, "scripts/release-notes.mjs"),
+        "--github",
+        "--output-dir",
+        notesDir,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_OUTPUT: outputPath },
+      }
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const outputs = Object.fromEntries(
+      readFileSync(outputPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => {
+          const at = line.indexOf("=");
+          return [line.slice(0, at), line.slice(at + 1)];
+        })
+    );
+    assert.equal(outputs.name, "remix-cloudflare-cache");
+    assert.equal(outputs.tag, `v${outputs.version}`);
+    assert.equal(outputs.notes_path, join(notesDir, "notes.md"));
+    assert.equal(
+      outputs.dist_tag,
+      outputs.prerelease === "true" ? "next" : "latest"
+    );
+    const expected = releaseMetadata(
+      JSON.parse(readFileSync(join(root, "package.json"), "utf8")),
+      readFileSync(join(root, "CHANGELOG.md"), "utf8")
+    );
+    assert.equal(readFileSync(outputs.notes_path!, "utf8"), expected.notes);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("release headings accept dates, links and CRLF, but reject duplicates", () => {
+  const dated = releaseMetadata(
+    { name: "example-cache", version: "1.2.0" },
+    "## [1.2.0](https://example.test/compare) - 2026-12-06\r\n\r\n- Notes.\r\n"
+  );
+  assert.equal(dated.notes, "- Notes.\n");
+  assert.throws(
+    () =>
+      releaseMetadata(
+        { name: "example-cache", version: "1.2.0" },
+        "## [1.2.0]\n- First.\n\n## [1.2.0] - 2026-12-06\n- Duplicate.\n"
+      ),
+    /multiple "## \[1\.2\.0\]" sections/
+  );
+  assert.equal(
+    releaseMetadata(
+      { name: "example-cache", version: "1.2.0" },
+      "```md\n## [1.2.0]\n```\n\n## [1.2.0]\n- Real.\n"
+    ).notes,
+    "- Real.\n"
+  );
+});
+
+test("semver ordering handles stable and prerelease identifiers", () => {
+  assert.equal(compareSemver("0.5.0", "0.5.0-rc.2"), 1);
+  assert.equal(compareSemver("0.5.0-rc.10", "0.5.0-rc.2"), 1);
+  assert.equal(compareSemver("0.5.0-rc.2", "0.5.0-rc.2"), 0);
+  assert.equal(compareSemver("0.5.0-rc.1", "0.5.0-beta.9"), 1);
+  assert.equal(compareSemver("0.5.0-1", "0.5.0-alpha"), -1);
+  assert.equal(compareSemver("0.5.0-alpha", "0.5.0-alpha.1"), -1);
+  assert.equal(compareSemver("0.4.9", "0.5.0"), -1);
+  assert.equal(compareSemver("1.0.0", "0.9.9"), 1);
+  assert.throws(() => compareSemver("v1.0.0", "1.0.0"), /Invalid semver/);
+});
+
+test("release tags refuse downgrades of latest and next", () => {
+  const metadata = releaseMetadata(
+    { name: "example-cache", version: "0.5.0" },
+    "## [0.5.0]\n- Stable.\n"
+  );
+  assert.doesNotThrow(() =>
+    assertSafeDistTag(metadata, { latest: "0.4.0", next: "0.5.0-rc.2" })
+  );
+  assert.throws(
+    () => assertSafeDistTag(metadata, { latest: "0.5.0" }),
+    /npm latest is already 0\.5\.0/
+  );
+  assert.throws(
+    () => assertSafeDistTag(metadata, { latest: "0.6.0" }),
+    /npm latest is already 0\.6\.0/
+  );
+  const prerelease = releaseMetadata(
+    { name: "example-cache", version: "0.5.0-rc.2" },
+    "## [0.5.0-rc.2]\n- Preview.\n"
+  );
+  assert.doesNotThrow(() =>
+    assertSafeDistTag(prerelease, { latest: "0.4.0", next: "0.5.0-rc.1" })
+  );
+  assert.throws(
+    () =>
+      assertSafeDistTag(prerelease, {
+        latest: "0.4.0",
+        next: "0.5.0-rc.2",
+      }),
+    /npm next is already 0\.5\.0-rc\.2/
+  );
+  assert.throws(
+    () => assertSafeDistTag(prerelease, { latest: "0.5.0" }),
+    /npm latest is already 0\.5\.0/
+  );
+});
+
+test("--check-tags rejects a downgrade through the CLI", () => {
+  const root = join(import.meta.dirname, "..");
+  const script = join(root, "scripts/release-notes.mjs");
+  const allowed = spawnSync(process.execPath, [script, "--check-tags"], {
+    encoding: "utf8",
+    input: JSON.stringify({ latest: "0.4.0", next: "0.5.0-rc.1" }),
+  });
+  assert.equal(allowed.status, 0, allowed.stderr);
+  const downgrade = spawnSync(process.execPath, [script, "--check-tags"], {
+    encoding: "utf8",
+    input: JSON.stringify({ latest: "9.0.0" }),
+  });
+  assert.notEqual(downgrade.status, 0);
+  assert.match(
+    downgrade.stderr,
+    /Refusing to publish .* npm latest is already 9\.0\.0/
   );
 });
 

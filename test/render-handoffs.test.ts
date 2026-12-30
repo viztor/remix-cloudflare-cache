@@ -171,6 +171,7 @@ test("incremental builds withdraw rejected documents and frames without touching
     "/account": { "cloudflare-cdn-cache-control": "no-cache" },
     "/variant": { vary: "*" },
     "/session": { vary: "Accept-Encoding, Cookie" },
+    "/language": { vary: "Accept-Language" },
     "/credentials": { vary: "authorization" },
     "/json": { "content-type": "application/json" },
     "/similar": { "content-type": "text/html-fake" },
@@ -359,6 +360,8 @@ test("unsafe output prefixes are rejected before cleanup", async () => {
   });
   for (const options of [
     { assetsDir: join(root, "nested"), prefix: "../__prerender" },
+    { assetsDir: join(root, "absolute"), prefix: "//__prerender" },
+    { assetsDir: join(root, "relative"), prefix: "__prerender" },
     {
       assetsDir: root,
       staticFrames: [{ prefix: "/.", target: "__prerender", routes: [] }],

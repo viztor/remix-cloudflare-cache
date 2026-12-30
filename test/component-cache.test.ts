@@ -480,6 +480,62 @@ test("public fills and live public fallbacks cannot copy an enclosing session", 
   assert.equal(await run(bob, card), "anonymous");
 });
 
+test("a dynamic cached public resolver cannot persist verified session output", async () => {
+  const { run, pop, r2, wait } = tiers();
+  const who = requestCache(() => getVerifiedScope()?.id ?? "guest");
+  let reads = 0;
+  const load = cached(
+    ["dynamic-who"],
+    async () => `${who()}:${++reads}`,
+    () => ({ revalidate: 60, scope: "public" as const })
+  );
+  await run(alice, async () => {
+    assert.equal(await load(), `${alice.id}:1`);
+  });
+  await run(bob, async () => {
+    assert.equal(await load(), `${bob.id}:2`);
+  });
+  await wait.flush();
+  assert.equal(getDataCacheL1Stats().entries, 0);
+  assert.equal(pop.stats.puts + r2.stats.puts, 0);
+
+  assert.equal(await run(null, load), "guest:3");
+  assert.equal(await run(null, load), "guest:3");
+  await wait.flush();
+  for (const [, response] of pop.entries) {
+    assert.doesNotMatch(new TextDecoder().decode(response.body), /alice|bob/);
+  }
+});
+
+test("a warm public dynamic entry cannot shadow a verified user's private variant", async () => {
+  const { run, wait } = tiers();
+  const who = requestCache(() => getVerifiedScope()?.id ?? "guest");
+  let loads = 0;
+  const load = cached(
+    ["dynamic-scope"],
+    async () => {
+      loads += 1;
+      return who();
+    },
+    (value) => ({
+      revalidate: 60,
+      scope: value === "guest" ? ("public" as const) : ("private" as const),
+    })
+  );
+  assert.equal(await run(null, load), "guest");
+  assert.equal(await run(null, load), "guest");
+  assert.equal(loads, 1);
+
+  assert.equal(await run(alice, load), alice.id);
+  assert.equal(await run(alice, load), alice.id);
+  assert.equal(loads, 2);
+  assert.equal(await run(bob, load), bob.id);
+  assert.equal(loads, 3);
+  assert.equal(await run(null, load), "guest");
+  assert.equal(loads, 3);
+  await wait.flush();
+});
+
 test("a public loader with unsupported arguments or a disabled policy still renders anonymously", async () => {
   const { run, pop, r2 } = tiers();
   const who = requestCache(() => getVerifiedScope()?.id ?? "guest");

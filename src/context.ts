@@ -458,6 +458,12 @@ export function setActiveUserEpoch(userId: string, epoch: string): void {
   }
 }
 
+/** Retire a same-request user rotation when a logout clears the epoch cookie. */
+export function clearActiveUserEpoch(userId: string): void {
+  const cleanId = userId.trim();
+  if (cleanId) requestCacheAls.getStore()?.rotatedUserEpochs.delete(cleanId);
+}
+
 /**
  * Read a newly rotated per-user epoch recorded earlier in the same request
  * (e.g. during a Remix 3 POST action rendering `<Frame>` islands), or `null`.

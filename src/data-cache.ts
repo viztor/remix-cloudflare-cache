@@ -1343,11 +1343,13 @@ export function cached<TArgs extends unknown[], TResult>(
         ? privateScopeKey
         : baseKey;
     // A dynamic policy resolver can choose `scope: "private"` per response.
-    // When a gateway-verified scope exists, look for both the private-scoped
-    // entry and the public entry so dynamic private responses actually hit.
+    // A verified caller never reads the public variant before the resolver runs:
+    // that variant may belong to an anonymous visitor and shadow a personalized
+    // policy decision. Authenticated dynamic entries therefore live only under
+    // their verified private partition.
     const candidateKeys =
       staticPolicy === null && privateScopeKey
-        ? [privateScopeKey, baseKey]
+        ? [privateScopeKey]
         : [storageKey];
     const useL1 = staticPolicy?.l1 !== false;
     const l2Override = staticPolicy?.l2;
@@ -1410,6 +1412,13 @@ export function cached<TArgs extends unknown[], TResult>(
               return;
             }
             if (resolved.scope === "private" && !verified) {
+              return;
+            }
+            if (
+              typeof policyOrResolver === "function" &&
+              verified &&
+              resolved.scope !== "private"
+            ) {
               return;
             }
             const writeKey =
@@ -1648,6 +1657,18 @@ export function cached<TArgs extends unknown[], TResult>(
             resolved === "skip" ||
             resolved.enabled === false ||
             resolved.revalidate <= 0
+          ) {
+            return {
+              value,
+              policy: "skip",
+              tags: mergeEntryTags(staticTags, loaded.tags),
+              nestedLife,
+            };
+          }
+          if (
+            typeof policyOrResolver === "function" &&
+            verified &&
+            resolved.scope !== "private"
           ) {
             return {
               value,

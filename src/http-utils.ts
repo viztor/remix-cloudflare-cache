@@ -236,18 +236,15 @@ export function isDocumentSnapshotRequest(
 
 // A static file cannot check credentials or a per-request variant fingerprint.
 export function isPublicSnapshot(response: Response): boolean {
+  const vary = response.headers.get("vary");
   return (
     response.status === 200 &&
     isHtmlContentType(response.headers) &&
     !forbidsStorage(response.headers) &&
-    !response.headers
-      .get("vary")
-      ?.split(",")
-      .some((field) =>
-        /^(?:cookie|authorization|proxy-authorization|cf-access-jwt-assertion)$/i.test(
-          field.trim()
-        )
-      )
+    (!vary ||
+      !vary
+        .split(",")
+        .some((field) => field.trim().toLowerCase() !== "accept-encoding"))
   );
 }
 

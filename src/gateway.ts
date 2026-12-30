@@ -482,7 +482,9 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
             ? "frame-private"
             : "priv"
           : decision.cohort
-            ? "seg"
+            ? rep === "frame"
+              ? "frame-public"
+              : "seg"
             : rep === "frame"
               ? "frame-public"
               : "ui";

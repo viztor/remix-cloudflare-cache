@@ -217,6 +217,9 @@ function snapshotPrefix(prefix: string): string {
   const clean = prefix.replace(/\/+$/, "");
   if (
     !clean ||
+    !clean.startsWith("/") ||
+    clean.startsWith("//") ||
+    clean.includes("//") ||
     clean.includes("\\") ||
     clean.split("/").some((part) => part === "." || part === "..")
   ) {
@@ -499,9 +502,14 @@ export async function prerenderStaticRoutes(
 
   // Non-destructive directory cleanup guard: never wipe the Static Assets root itself!
   if (options.cleanOutDir !== false) {
+    const cwd = pathMod.resolve(process.cwd());
+    const cwdRelative = pathMod.relative(prerenderOutDir, cwd);
     if (
       pathMod.dirname(prerenderOutDir) === prerenderOutDir ||
-      prerenderOutDir === pathMod.resolve(process.cwd())
+      prerenderOutDir === cwd ||
+      (cwdRelative !== "" &&
+        !cwdRelative.startsWith("..") &&
+        !pathMod.isAbsolute(cwdRelative))
     ) {
       throw new Error(
         `Refusing to clean unsafe prerender outDir "${prerenderOutDir}".`
@@ -515,17 +523,22 @@ export async function prerenderStaticRoutes(
     if (pathMod.basename(prerenderOutDir) !== prefixSubpath) {
       try {
         const existingEntries = await readdir(prerenderOutDir);
-        const colliding = existingEntries.filter((name) =>
-          PROTECTED_STATIC_ROOT_ENTRIES.has(name)
-        );
-        if (colliding.length > 0) {
+        if (existingEntries.length > 0) {
+          const protectedEntries = existingEntries.filter((name) =>
+            PROTECTED_STATIC_ROOT_ENTRIES.has(name)
+          );
+          const listed = (
+            protectedEntries.length ? protectedEntries : existingEntries
+          )
+            .slice(0, 5)
+            .join(", ");
           throw new Error(
-            `Refusing to clean outDir "${prerenderOutDir}" because it contains built static assets (${colliding.join(", ")}) — pass \`assetsDir: "${prerenderOutDir}"\` (or \`outDir: "${pathMod.join(prerenderOutDir, prefixSubpath)}"\`) so non-prerender assets are preserved.`
+            `Refusing to clean outDir "${prerenderOutDir}" because it contains existing files (${listed}) — pass \`cleanOutDir: false\`, a dedicated \`outDir\` ending in "${prefixSubpath}", or \`assetsDir\` with the default prefix so unrelated files are preserved.`
           );
         }
       } catch (error) {
         if (
-          error instanceof Error &&
+          !(error instanceof Error) ||
           (error as NodeJS.ErrnoException).code !== "ENOENT"
         ) {
           throw error;

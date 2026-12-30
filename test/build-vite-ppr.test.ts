@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -46,6 +46,122 @@ import {
   rewriteTopLevelClientEntries,
   withViteSsrPrerenderServer,
 } from "../src/vite.ts";
+
+test("precompileRemixAssets confines output paths and strips URL queries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "asset-precompile-"));
+  try {
+    const outDir = join(root, "public");
+    await mkdir(outDir, { recursive: true });
+    const server = (assets: { url: string }[]) => ({
+      async getAssets() {
+        return assets;
+      },
+      async fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        return path.endsWith(".js")
+          ? new Response("export default 1", {
+              headers: { "content-type": "text/javascript" },
+            })
+          : null;
+      },
+    });
+    const unsafe = await precompileRemixAssets(
+      server([{ url: "/../escaped.js" }]),
+      { outDir, clean: false }
+    );
+    assert.equal(unsafe.failures.length, 1);
+    assert.match(unsafe.failures[0]!.reason, /unsafe path segment/);
+    assert.equal(existsSync(join(root, "escaped.js")), false);
+
+    await assert.rejects(
+      () => precompileRemixAssets(server([]), { outDir, basePath: "/" }),
+      /Unsafe asset basePath/
+    );
+    assert.equal(existsSync(outDir), true);
+
+    const queried = await precompileRemixAssets(
+      server([{ url: "/assets/app.js?v=1" }]),
+      { outDir, basePath: "/assets" }
+    );
+    assert.equal(queried.failures.length, 0);
+    assert.equal(existsSync(join(outDir, "assets/app.js")), true);
+    assert.equal(existsSync(join(outDir, "assets/app.js?v=1")), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("prerender cleanup refuses unrelated existing files and ancestors of cwd", async () => {
+  const root = await mkdtemp(join(tmpdir(), "prerender-guard-"));
+  try {
+    const outDir = join(root, "output");
+    await mkdir(outDir, { recursive: true });
+    await writeFile(join(outDir, "robots.txt"), "keep");
+    await writeFile(join(outDir, "index.html"), "keep");
+    await assert.rejects(
+      () =>
+        prerenderStaticRoutes({
+          outDir,
+          variants: [{ paths: ["/about"] }],
+          render: () =>
+            new Response("<!DOCTYPE html><html>ok</html>", {
+              headers: { "content-type": "text/html" },
+            }),
+        }),
+      /contains existing files/
+    );
+    assert.equal(await readFile(join(outDir, "robots.txt"), "utf8"), "keep");
+    assert.equal(await readFile(join(outDir, "index.html"), "utf8"), "keep");
+
+    await assert.rejects(
+      () =>
+        prerenderStaticRoutes({
+          outDir: join(process.cwd(), ".."),
+          variants: [{ paths: ["/about"] }],
+          render: () => new Response("<!DOCTYPE html><html>ok</html>"),
+        }),
+      /unsafe prerender outDir/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Vite fs guard keeps user deny paths but unblocks transitive JS/TS config imports", () => {
+  const guard = remixCacheVite().find(
+    (plugin) => plugin.name === "remix-cache:cloudflare-fs-guard"
+  ) as
+    | {
+        config?: {
+          handler?: (config: { server: { fs: { deny: string[] } } }) => void;
+        };
+      }
+    | undefined;
+  assert.ok(guard?.config?.handler);
+  const config = {
+    server: {
+      fs: {
+        deny: [
+          "/project/secrets.json",
+          "/project/.env",
+          "/project/.envrc",
+          "/project/id_rsa",
+          "/project/cloudflare.config.ts",
+          "/project/cache.config.ts",
+          "/project/src/shared.ts",
+        ],
+      },
+    },
+  };
+  guard.config.handler(config);
+  assert.deepEqual(config.server.fs.deny, [
+    "/project/secrets.json",
+    "/project/.env",
+    "/project/.envrc",
+    "/project/id_rsa",
+    "/project/cloudflare.config.ts",
+  ]);
+});
 
 test("createCloudflareEntrypoints + createMockWorkersCacheRuntime simulate 2-lane EdgeCache default AND 3-lane opt-in", async () => {
   resetDataCache();

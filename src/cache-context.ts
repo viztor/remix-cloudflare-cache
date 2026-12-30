@@ -12,6 +12,7 @@ import { revalidatePath, updateTag } from "./actions.ts";
 import {
   cacheLife,
   cacheTag,
+  clearActiveUserEpoch,
   getRequestCacheContext,
   getVerifiedScope,
   noStore,
@@ -461,7 +462,16 @@ export function createCacheContext(
       }
 
       let l1Evicted = 0;
-      if (inv.bumpEpoch) {
+      if (inv.clearEpoch) {
+        if (options.userId) clearActiveUserEpoch(options.userId);
+        if (options.responseHeaders && options.cookieName !== null) {
+          const name = options.cookieName ?? DEFAULT_USER_EPOCH_COOKIE;
+          options.responseHeaders.append(
+            "set-cookie",
+            `${name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`
+          );
+        }
+      } else if (inv.bumpEpoch) {
         if (options.onBumpEpoch) {
           options.onBumpEpoch();
         } else if (options.userId && options.secret) {
@@ -537,7 +547,9 @@ export function createCacheContext(
 
       const pathList = toUniqueTrimmedList(inv.paths);
       for (const pathname of pathList) {
-        await revalidatePath(pathname);
+        await revalidatePath(pathname, {
+          mode: isHard ? "purge" : "invalidate",
+        });
       }
 
       return {

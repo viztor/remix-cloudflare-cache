@@ -580,6 +580,14 @@ test("regression: API response helpers and stampCacheHeaders fail closed on 5xx 
 });
 
 test("regression: prerender asset paths encode dot segments and frame targets safely", () => {
+  assert.notEqual(
+    buildPrerenderAssetPath("", "/a%20b"),
+    buildPrerenderAssetPath("", "/a~20b")
+  );
+  assert.throws(
+    () => buildPrerenderAssetPath("", "/foo//bar"),
+    /Unsafe prerender pathname/
+  );
   assert.equal(
     buildPrerenderAssetPath("..", "/safe"),
     "/__prerender/~2E~2E/safe.html"

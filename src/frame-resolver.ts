@@ -141,7 +141,7 @@ function sameOriginFrame(src: string, origin: string): URL {
 function frameRequest(parent: Request, url: URL, target?: string): Request {
   const headers = new Headers(parent.headers);
   headers.set("x-remix-frame", "true");
-  headers.set("accept", "text/html");
+  headers.set("accept", parent.headers.get("accept") ?? "text/html");
   // A parent validator, body length or byte range never describes its child.
   for (const name of [
     "if-none-match",
@@ -159,6 +159,47 @@ function frameRequest(parent: Request, url: URL, target?: string): Request {
     headers.set("x-remix-target", target.trim().slice(0, 128));
   else headers.delete("x-remix-target");
   return new Request(url, { headers });
+}
+
+function cleanFrameRequest(
+  parent: Request,
+  url: URL,
+  target?: string
+): Request {
+  const headers = new Headers(frameRequest(parent, url, target).headers);
+  for (const name of [
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "cf-access-jwt-assertion",
+  ])
+    headers.delete(name);
+  return new Request(url, { method: "GET", headers });
+}
+
+function redirectTarget(
+  response: Response,
+  baseUrl: URL,
+  expectedOrigin: string
+): URL | null {
+  if (
+    ![301, 302, 303, 307, 308].includes(response.status) ||
+    !response.headers.has("location")
+  ) {
+    return null;
+  }
+  const location = response.headers.get("location")!;
+  let next: URL;
+  try {
+    next = new URL(location, baseUrl);
+  } catch {
+    throw new Error(`Frame redirect has an invalid Location: ${location}`);
+  }
+  if (next.origin !== expectedOrigin || next.username || next.password) {
+    throw new Error(`Frame redirect is not same-origin: ${next.origin}`);
+  }
+  next.hash = "";
+  return next;
 }
 
 async function frameBody(res: Response, stream: boolean) {
@@ -246,6 +287,11 @@ export function createEdgeFrameResolver<
     if (policy.scope !== "public") noStore();
 
     const cleanTarget = target?.trim() ? target.trim().slice(0, 128) : null;
+    const cleanReq = cleanFrameRequest(
+      options.parentRequest,
+      frameUrl,
+      cleanTarget ?? undefined
+    );
 
     // A local router runs in the caller's isolate. Give it only the identity
     // verified for this frame, never the page's identity or session memo.
@@ -253,16 +299,38 @@ export function createEdgeFrameResolver<
       request = frameRequest(options.parentRequest, frameUrl, target),
       verifiedScope: VerifiedScopeIdentity | null = null
     ) => {
-      const response = await runWithCacheContext(
+      return runWithCacheContext(
         {
           verifiedScope,
           execCtx: options.ctx,
           runtimeEnv: options.env,
           buildVersion: options.versionId,
         },
-        () => options.fallbackFetch(request)
+        async () => {
+          let current = request;
+          const seen = new Set<string>();
+          for (let hop = 0; hop < 4; hop++) {
+            if (seen.has(current.url)) break;
+            seen.add(current.url);
+            const response = await options.fallbackFetch(current);
+            const next = redirectTarget(
+              response,
+              new URL(current.url),
+              parentUrl.origin
+            );
+            if (!next) return returnBody(response);
+            noStore();
+            void response.body?.cancel().catch(() => {});
+            current = new Request(next, {
+              method: "GET",
+              headers: current.headers,
+            });
+          }
+          throw new Error(
+            "createEdgeFrameResolver: too many redirects in fallbackFetch"
+          );
+        }
       );
-      return returnBody(response);
     };
 
     if (policy.scope === "uncached") {
@@ -295,7 +363,7 @@ export function createEdgeFrameResolver<
     } else if (policy.scope === "segment") {
       const cleanId = policy.id.trim();
       if (!cleanId) {
-        return fallback();
+        return fallback(cleanReq);
       }
       const cohortKey = hashScopeIdentifier("segment", cleanId, secret);
       enrichedProps[REMIX_CACHE_INTERNAL_LANE_PROP] = "frame-public";
@@ -359,34 +427,38 @@ export function createEdgeFrameResolver<
       enrichedProps[REMIX_CACHE_INTERNAL_SCOPE_IDENTITY_PROP] = verified;
     }
 
-    // Use the same credential-free request for local and edge rendering.
-    const cleanHeaders: Record<string, string> = {
-      "x-remix-frame": "true",
-      accept: "text/html",
-    };
-    if (cleanTarget) {
-      cleanHeaders["x-remix-target"] = cleanTarget;
-    }
-    const cleanReq = new Request(frameUrl.toString(), {
-      method: "GET",
-      headers: cleanHeaders,
-    });
     const fetcher = resolveEntrypointFetcher(
       options.ctx,
       edgeName,
       enrichedProps
     );
     if (!fetcher) {
-      return policy.scope === "segment"
-        ? fallback()
-        : fallback(cleanReq, verified);
+      return fallback(cleanReq, verified);
     }
-    const canonicalKey = buildCanonicalCacheUrl(cleanReq);
-    const cachedRes = await fetchCacheEntrypoint(
-      fetcher,
-      cleanReq,
-      canonicalKey
-    );
-    return returnBody(cachedRes);
+    let current = cleanReq;
+    const seen = new Set<string>();
+    for (let hop = 0; hop < 4; hop++) {
+      if (seen.has(current.url)) break;
+      seen.add(current.url);
+      const cachedRes = await fetchCacheEntrypoint(
+        fetcher,
+        current,
+        buildCanonicalCacheUrl(current)
+      );
+      const next = redirectTarget(
+        cachedRes,
+        new URL(current.url),
+        parentUrl.origin
+      );
+      if (!next) return returnBody(cachedRes);
+      noStore();
+      void cachedRes.body?.cancel().catch(() => {});
+      current = cleanFrameRequest(
+        options.parentRequest,
+        next,
+        cleanTarget ?? undefined
+      );
+    }
+    throw new Error("createEdgeFrameResolver: too many redirects");
   };
 }

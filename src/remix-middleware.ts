@@ -86,6 +86,7 @@ import {
   detectRemixRepresentation,
   readRemixFrameTarget,
 } from "./gateway.ts";
+import { isHtmlContentType } from "./http-utils.ts";
 import {
   buildScopeEdgeTag,
   buildUserEpochSetCookie,
@@ -257,6 +258,13 @@ function appendVary(headers: Headers, name: string): void {
   const tokens = existing.split(",").map((s) => s.trim().toLowerCase());
   if (!tokens.includes(lower)) {
     headers.set("vary", `${existing}, ${name}`);
+  }
+}
+
+function appendRepresentationVary(headers: Headers): void {
+  if (!isHtmlContentType(headers) || headers.get("vary")?.includes("*")) return;
+  for (const name of ["X-Remix-Frame", "X-Remix-Target", "Accept", "RSC"]) {
+    appendVary(headers, name);
   }
 }
 
@@ -632,8 +640,30 @@ export function createRemixCacheMiddleware<
       return await next();
     }
 
-    // Strip Cookie, Authorization, Range, and X-Remix-Top-Frame-Src before EdgeCache!
-    const cleanHeaders = new Headers();
+    // Keep request negotiation headers (Origin, Accept-Language, custom Vary
+    // inputs) while removing credentials, validators and parent-only fields.
+    const cleanHeaders = new Headers(req.headers);
+    for (const name of [
+      "cookie",
+      "authorization",
+      "proxy-authorization",
+      "cf-access-jwt-assertion",
+      "range",
+      "x-remix-frame",
+      "x-remix-target",
+      "x-remix-top-frame-src",
+      "if-none-match",
+      "if-modified-since",
+      "if-match",
+      "if-unmodified-since",
+      "if-range",
+      "content-length",
+      "content-type",
+      "content-encoding",
+      "transfer-encoding",
+    ]) {
+      cleanHeaders.delete(name);
+    }
     const accept = req.headers.get("accept");
     if (accept) {
       cleanHeaders.set("accept", accept);
@@ -666,7 +696,7 @@ export function createRemixCacheMiddleware<
       outHeaders.delete("cloudflare-cdn-cache-control");
       outHeaders.delete("cache-tag");
       appendVary(outHeaders, "Cookie");
-      if (target) appendVary(outHeaders, "X-Remix-Target");
+      appendRepresentationVary(outHeaders);
       return new Response(cached.body, {
         status: cached.status,
         statusText: cached.statusText,
@@ -674,16 +704,19 @@ export function createRemixCacheMiddleware<
       });
     }
 
-    if (target) {
-      const outHeaders = new Headers(cached.headers);
-      appendVary(outHeaders, "X-Remix-Target");
-      return new Response(cached.body, {
-        status: cached.status,
-        statusText: cached.statusText,
-        headers: outHeaders,
-      });
+    const outHeaders = new Headers(cached.headers);
+    appendRepresentationVary(outHeaders);
+    if (target) appendVary(outHeaders, "X-Remix-Target");
+    if (
+      outHeaders.get("vary") === cached.headers.get("vary") &&
+      !outHeaders.has("x-remix-target")
+    ) {
+      return cached;
     }
-
-    return cached;
+    return new Response(cached.body, {
+      status: cached.status,
+      statusText: cached.statusText,
+      headers: outHeaders,
+    });
   };
 }

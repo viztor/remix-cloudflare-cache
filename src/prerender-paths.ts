@@ -29,7 +29,10 @@ export function encodePrerenderSegment(segment: string): string {
   // crafted route or variant escape the output directory via path.join().
   if (decoded === ".") return "~2E";
   if (decoded === "..") return "~2E~2E";
-  return encodeURIComponent(decoded).replaceAll("%", "~");
+  // Escape literal tildes so `%20` -> `~20` can never alias a literal `~20`.
+  return encodeURIComponent(decoded)
+    .replaceAll("~", "~7E")
+    .replaceAll("%", "~");
 }
 
 /** Encode a named `<Frame>` target for use as a single safe directory segment. */
@@ -41,11 +44,13 @@ export function encodePrerenderTarget(target: string): string {
 }
 
 function encodeRoutePath(pathname: string): string {
-  return pathname
-    .replace(/^\/|\/$/g, "")
-    .split("/")
-    .map(encodePrerenderSegment)
-    .join("/");
+  const trimmed = pathname.replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return "";
+  const segments = trimmed.split("/");
+  if (segments.some((segment) => !segment)) {
+    throw new TypeError(`Unsafe prerender pathname: "${pathname}"`);
+  }
+  return segments.map(encodePrerenderSegment).join("/");
 }
 
 /**

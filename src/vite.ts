@@ -348,9 +348,18 @@ function shouldKeepFsDenyEntry(entry: string): boolean {
     !/[*?[\]{}]/.test(entry);
   if (!isConcreteAbsPath) return true;
   const base = entry.slice(entry.lastIndexOf("/") + 1);
-  return /^(?:cloudflare\.config\.[^/]+|wrangler\.(?:jsonc?|toml)|\.env(?:\..+)?|\.dev\.vars(?:\..+)?|\.npmrc|\.yarnrc(?:\.yml)?)$/i.test(
-    base
-  );
+  if (
+    /^(?:cloudflare\.config\.[^/]+|wrangler\.(?:jsonc?|toml)|\.env(?:\..+)?|\.dev\.vars(?:\..+)?|\.npmrc|\.yarnrc(?:\.yml)?)$/i.test(
+      base
+    ) ||
+    base.startsWith(".")
+  ) {
+    return true;
+  }
+  // @cloudflare/vite-plugin adds all transitive config dependencies to
+  // fs.deny. Only unblock ordinary JS/TS module files; user-configured deny
+  // entries for data files, keys or other secrets must stay blocked.
+  return !/\.(?:[cm]?[jt]sx?|vue|svelte)$/i.test(base);
 }
 
 /**

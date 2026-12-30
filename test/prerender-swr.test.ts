@@ -455,6 +455,23 @@ test("a hard purge of an asset tag prevents the first snapshot hit", async () =>
   await wait.flush();
 });
 
+test("a future R2 cachedAt is rejected instead of bypassing freshness and tags", async () => {
+  useClock();
+  const { read, wait, r2 } = setup({
+    assets: { fetch: async () => new Response(null, { status: 404 }) },
+    prerenderedAtMs: undefined,
+  });
+  assert.equal(await (await read(async () => html("first"))).text(), "first");
+  await wait.flush();
+  const [key] = r2.keys();
+  assert.ok(key);
+  const item = r2.store.get(key);
+  assert.ok(item?.customMetadata);
+  item.customMetadata.cachedAt = String(Date.now() + 60_000);
+  assert.equal(await (await read(async () => html("fresh"))).text(), "fresh");
+  await wait.flush();
+});
+
 test("an unusable R2 read, disabled R2, or unknown snapshot age falls through to SSR", async () => {
   useClock();
   for (const override of [

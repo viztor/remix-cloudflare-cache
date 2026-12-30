@@ -15,7 +15,7 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
@@ -890,13 +890,26 @@ export async function precompileRemixAssets(
   options: PrecompileRemixAssetsOptions
 ): Promise<PrecompileRemixAssetsSummary> {
   const outDir = resolve(options.outDir);
-  const basePath =
-    "/" + (options.basePath ?? "/assets").replace(/^\/+|\/+$/g, "");
+  const rawBase = (options.basePath ?? "/assets").trim();
+  const cleanBase = rawBase.replace(/^\/+|\/+$/g, "");
+  if (
+    !cleanBase ||
+    cleanBase
+      .split("/")
+      .some((part) => !part || part === "." || part === "..") ||
+    /[\\?#*]/.test(cleanBase)
+  ) {
+    throw new TypeError(`Unsafe asset basePath: "${rawBase}"`);
+  }
+  const basePath = `/${cleanBase}`;
   const origin = (options.origin ?? "https://assets.invalid").replace(
     /\/+$/,
     ""
   );
-  const assetSubdir = join(outDir, basePath.replace(/^\/+/, ""));
+  const assetSubdir = resolve(outDir, cleanBase);
+  if (relative(outDir, assetSubdir).startsWith(`..${sep}`)) {
+    throw new TypeError(`Unsafe asset basePath: "${rawBase}"`);
+  }
   const manifestPath = resolve(
     options.manifestPath ?? join(assetSubdir, "asset-manifest.json")
   );
@@ -969,6 +982,21 @@ export async function precompileRemixAssets(
   for (const rawUrl of urlsToEmit) {
     const relUrl = rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`;
     try {
+      const rawPath = relUrl.split(/[?#]/, 1)[0]!;
+      let decodedRaw: string;
+      try {
+        decodedRaw = decodeURIComponent(rawPath);
+      } catch {
+        throw new Error("asset URL contains invalid percent encoding");
+      }
+      if (
+        !decodedRaw.startsWith("/") ||
+        decodedRaw.includes("\\") ||
+        decodedRaw.includes("\0") ||
+        decodedRaw.split("/").some((part) => part === "." || part === "..")
+      ) {
+        throw new Error("asset URL contains an unsafe path segment");
+      }
       const res = await assetServer.fetch(new Request(`${origin}${relUrl}`));
       if (!res || !res.ok) {
         await res?.body?.cancel();
@@ -978,10 +1006,40 @@ export async function precompileRemixAssets(
         });
         continue;
       }
+      let assetUrl: URL;
+      try {
+        assetUrl = new URL(relUrl, origin);
+      } catch {
+        await res.body?.cancel();
+        throw new Error("asset URL is invalid");
+      }
+      if (assetUrl.origin !== new URL(origin).origin) {
+        await res.body?.cancel();
+        throw new Error("asset URL must stay on the configured origin");
+      }
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(assetUrl.pathname);
+      } catch {
+        await res.body?.cancel();
+        throw new Error("asset URL contains invalid percent encoding");
+      }
+      if (
+        !decodedPath.startsWith("/") ||
+        decodedPath.includes("\\") ||
+        decodedPath.includes("\0") ||
+        decodedPath.split("/").some((part) => part === "." || part === "..")
+      ) {
+        await res.body?.cancel();
+        throw new Error("asset URL contains an unsafe path segment");
+      }
       const bytes = new Uint8Array(await res.arrayBuffer());
       const contentType =
         res.headers.get("content-type") ?? "application/octet-stream";
-      const targetFile = join(outDir, relUrl.replace(/^\/+/, ""));
+      const targetFile = resolve(outDir, assetUrl.pathname.replace(/^\/+/, ""));
+      if (targetFile === outDir || !targetFile.startsWith(`${outDir}${sep}`)) {
+        throw new Error("asset URL escapes the output directory");
+      }
       await mkdir(dirname(targetFile), { recursive: true });
       await writeFile(targetFile, bytes);
       files[relUrl] = { contentType, bytes: bytes.byteLength };

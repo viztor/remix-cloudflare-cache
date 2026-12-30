@@ -552,6 +552,7 @@ test("createFrameCacheKey + remixCache() + merged L2 streaming cache(): short-ci
     () => dispatch(new Request("https://shop.example/parent-with-cached-child"))
   );
   assert.equal(p1.headers.get("x-remix-cache"), "MISS");
+  assert.match(p1.headers.get("vary") ?? "", /\*/);
   assert.equal(
     await p1.text(),
     "<html>parent #1:<section>child #1</section></html>"
@@ -631,6 +632,7 @@ test("createFrameCacheKey + remixCache() + merged L2 streaming cache(): short-ci
       dispatch(new Request("https://shop.example/parent-with-uncached-child"))
   );
   assert.equal(await uncached1.text(), "<html><aside>live #1</aside></html>");
+  assert.match(uncached1.headers.get("cache-control") ?? "", /private/);
   await wait.flush();
   const uncachedKey = createFrameCacheKey(
     new Request("https://shop.example/parent-with-uncached-child"),
