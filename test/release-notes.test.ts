@@ -62,7 +62,7 @@ test("a release cannot publish without notes for its exact version", () => {
   assert.throws(
     () =>
       releaseMetadata({ name: "example-cache", version: "1.2.0" }, changelog),
-    /no "## \[1\.2\.0\]" section/
+    /no "## \[1\.2\.0\]" or "## 1\.2\.0" section/
   );
   assert.throws(
     () =>
@@ -157,13 +157,18 @@ test("release headings accept dates, links and CRLF, but reject duplicates", () 
     "## [1.2.0](https://example.test/compare) - 2026-12-06\r\n\r\n- Notes.\r\n"
   );
   assert.equal(dated.notes, "- Notes.\n");
+  const plain = releaseMetadata(
+    { name: "example-cache", version: "1.2.0" },
+    "## 1.2.0 - 2026-12-06\n\n### Patch Changes\n\n- Plain notes.\n"
+  );
+  assert.equal(plain.notes, "### Patch Changes\n\n- Plain notes.\n");
   assert.throws(
     () =>
       releaseMetadata(
         { name: "example-cache", version: "1.2.0" },
         "## [1.2.0]\n- First.\n\n## [1.2.0] - 2026-12-06\n- Duplicate.\n"
       ),
-    /multiple "## \[1\.2\.0\]" sections/
+    /multiple "## \[1\.2\.0\]" or "## 1\.2\.0" sections/
   );
   assert.equal(
     releaseMetadata(

@@ -272,15 +272,17 @@ export default defineCfRemixCacheConfig(
 
 ## 5. Releases
 
-Pushing a version bump to `main` runs the [Release workflow](../.github/workflows/release.yml), which can also be started from **Actions → Release → Run workflow**. No release tag has to be pushed by hand.
+Versioning and changelogs use [Changesets](https://changesets.dev). Add a changeset for each user-facing change:
 
-To release a version:
+```sh
+pnpm changeset
+```
 
-1. Set the new semver version in `package.json`.
-2. Add a matching `## [<version>]` section to [CHANGELOG.md](../CHANGELOG.md). The workflow reads its Markdown as the release notes and fails if the section is missing or empty.
-3. Merge the change to `main`. The workflow runs the checks, tests and package build before publishing to npm and creating the GitHub Release.
+Choose the affected package and `patch`, `minor` or `major`, then describe the change. Pushing to `main` runs the [Version workflow](../.github/workflows/version.yml), which opens or updates a **Version Packages** pull request. That pull request bumps `package.json`, updates `CHANGELOG.md` and removes the consumed changeset files. Merge it to release.
 
-Prereleases publish under the `next` dist-tag and are marked as GitHub prereleases. Stable versions publish under `latest`. The workflow reads `package.json` and the registry before doing any work: if that version is already on npm, it skips publication and only ensures the GitHub Release exists. It also skips an existing release, so reruns do not duplicate a release.
+Merging the version change to `main` runs the [Release workflow](../.github/workflows/release.yml), which can also be started from **Actions → Release → Run workflow**. It runs the checks, tests and package build on Node 22, 24 and 26 before publishing to npm and creating the GitHub Release. No release tag has to be pushed by hand. A manual `package.json` version bump with a matching `## [<version>]` or `## <version>` changelog section remains supported; the workflow fails if the section is missing or empty.
+
+Prereleases publish under the `next` dist-tag and are marked as GitHub prereleases. Stable versions publish under `latest`. The workflow reads `package.json` and the registry before doing any work: if that version is already on npm, it skips publication and only ensures the GitHub Release exists. It also skips an existing release, so reruns do not duplicate a release. `pnpm exec changeset pre enter rc` starts a prerelease series and `pnpm exec changeset pre exit` returns to stable releases.
 
 Publication uses [npm trusted publishing](https://docs.npmjs.com/trusted-publishers) through GitHub OIDC from the `release.yml` workflow. No long-lived `NPM_TOKEN` is stored in GitHub. The first release after adding a trusted publisher validates the connection; npm expires an unvalidated configuration after two days.
 
@@ -294,6 +296,8 @@ Run these from the repository root. For development, use Node 22.19+, 24.11+ or 
 
 | Script | Purpose |
 | --- | --- |
+| `pnpm changeset` | Record a `patch`, `minor`, `major` or empty change for the Version Packages pull request. |
+| `pnpm exec changeset status` | Show which packages the pending changesets will bump. |
 | `pnpm run build` | `vp pack` builds all source exports together to share request state. Outputs ESM and NodeNext-compatible declarations in `dist/`. |
 | `pnpm run cost` | Compare direct, gateway, cached and storage-heavy traffic. Supply a monthly usage JSON file for a custom estimate. |
 | `pnpm run cost:d1` | Check one billing period against `MAX_D1_OVERAGE_USD`, or use `--recent` to check five-minute D1 row counts with `cf`. See [[STATIC_DELIVERY_AND_COST]]. |

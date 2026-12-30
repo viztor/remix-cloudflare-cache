@@ -7,7 +7,7 @@ status: note
 
 See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationale behind these changes.
 
-## [0.5.0]
+## 0.5.0
 
 Stable release of the component caching, static delivery and redirect-safety work tested in the `0.5.0-rc` releases.
 
@@ -22,12 +22,12 @@ Stable release of the component caching, static delivery and redirect-safety wor
 
 - Fixed redirect loops in cached HTML, API, middleware and frame requests. Worker entrypoints now stop at the first response instead of following `Location` with the source URL's `cf.cacheKey`. Applications can remove their manual redirect wrappers after upgrading.
 
-## [0.5.0-rc.2]
+## 0.5.0-rc.2
 
 - Updated package metadata and documentation links for the renamed `viztor/remix-cloudflare-cache` repository.
 - Added automated npm publication and GitHub Releases through the Release workflow.
 
-## [0.5.0-rc.1]
+## 0.5.0-rc.1
 
 ### Added
 
@@ -39,11 +39,11 @@ Stable release of the component caching, static delivery and redirect-safety wor
 
 - Fixed redirect loops in cached HTML, API, middleware and frame requests. Worker entrypoints now stop at the first response instead of following `Location` with the source URL's `cf.cacheKey`. Applications can remove their manual redirect wrappers after upgrading.
 
-## [0.5.0-rc.0]
+## 0.5.0-rc.0
 
 - Added scoped component caching, static delivery policies and guarded prerender refreshes. See [[CACHE_STRATEGY]] for dispatch order and storage defaults.
 
-## [0.4.0]
+## 0.4.0
 
 > [!important] New package name
 > Install `remix-cloudflare-cache` from npm. The unscoped npm package `remix-cache` belongs to a different project.
@@ -51,7 +51,7 @@ Stable release of the component caching, static delivery and redirect-safety wor
 - When upgrading from the 0.3.0 GitHub archive, replace the dependency and change the import prefix from `remix-cache` to `remix-cloudflare-cache`. All 14 entrypoints keep their existing suffixes. See [[README]] for examples.
 - The Vite plugin now uses `remix-cloudflare-cache/cloudflare` for generated Durable Object imports. Cache namespaces, HTTP headers, plugin IDs and stored keys retain their previous names.
 
-## [0.3.0]
+## 0.3.0
 
 > [!important] 0.3 migration
 > See [[README]] for the standalone pnpm tarball, runtime requirements and operation counts.
@@ -135,7 +135,7 @@ Stable release of the component caching, static delivery and redirect-safety wor
 - **`cachedFetch` stream bodies & response cap**: oversized `ReadableStream` request bodies are teed so `BYPASS` still sends the full payload, and responses larger than `maxResponseBytes` (default 10 MiB) bypass cache capture with bounded streaming reads (`fetch-cache.ts`).
 - **Refactor**: `cache()` L2 outward header normalization is centralized in `formatL2HitHeaders()`, and `readInternalEdgeEnv()` centralizes internal env-prop parsing (`action-cache.ts`, `cloudflare-entrypoints.ts`, `cloudflare-app.ts`).
 
-## [0.2.0] - 2026-12-06
+## 0.2.0 - 2026-12-06
 
 ### Added
 

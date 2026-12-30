@@ -48,16 +48,21 @@ function changelogEntry(changelog, version) {
     if (!fence && /^##\s/.test(line)) headings.push(index);
   }
   const matching = headings.filter((index) => {
-    const heading = /^## \[([^\]]+)\](?:\([^)]*\))?(?:\s+-\s+.+)?\s*$/.exec(
-      lines[index]
-    );
-    return heading?.[1] === version;
+    const heading =
+      /^## (?:\[([^\]]+)\](?:\([^)]*\))?|([0-9][0-9A-Za-z.+-]*))(?:\s+-\s+.+)?\s*$/.exec(
+        lines[index]
+      );
+    return (heading?.[1] ?? heading?.[2]) === version;
   });
   if (matching.length === 0) {
-    throw new Error(`CHANGELOG.md has no "## [${version}]" section`);
+    throw new Error(
+      `CHANGELOG.md has no "## [${version}]" or "## ${version}" section`
+    );
   }
   if (matching.length > 1) {
-    throw new Error(`CHANGELOG.md has multiple "## [${version}]" sections`);
+    throw new Error(
+      `CHANGELOG.md has multiple "## [${version}]" or "## ${version}" sections`
+    );
   }
   const start = matching[0];
   const end = headings.find((index) => index > start) ?? lines.length;
