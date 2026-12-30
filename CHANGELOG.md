@@ -7,6 +7,11 @@ status: note
 
 See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationale behind these changes.
 
+## [0.5.0-rc.2]
+
+- Updated package metadata and documentation links for the renamed `viztor/remix-cloudflare-cache` repository.
+- Added automated npm publication and GitHub Releases through the Release workflow.
+
 ## [0.5.0-rc.1]
 
 ### Added
