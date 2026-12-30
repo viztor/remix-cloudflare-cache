@@ -681,6 +681,37 @@ export function writeR2PublicObject(
   return commitR2PublicObject(bucket, r2Key, response, route, options);
 }
 
+// Keep writes to one R2 key ordered inside an isolate. An older SWR refresh
+// may already be inside `bucket.put()` when a blocking render finishes; without
+// serialization that in-flight put can overwrite the newer response.
+const r2WriteQueues = new WeakMap<object, Map<string, Promise<void>>>();
+
+function serializeR2Write<T>(
+  bucket: R2BucketLike,
+  key: string,
+  task: () => Promise<T>
+): Promise<T> {
+  let queues = r2WriteQueues.get(bucket);
+  if (!queues) {
+    queues = new Map();
+    r2WriteQueues.set(bucket, queues);
+  }
+  const previous = queues.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => {}).then(task);
+  const marker = run.then(
+    () => undefined,
+    () => undefined
+  );
+  queues.set(key, marker);
+  void marker.finally(() => {
+    if (queues?.get(key) === marker) {
+      queues.delete(key);
+      if (queues.size === 0) r2WriteQueues.delete(bucket);
+    }
+  });
+  return run;
+}
+
 /** Internal store fills capture a generation before the render, not after it. */
 export async function commitR2PublicObject(
   bucket: R2BucketLike,
@@ -799,10 +830,12 @@ export async function commitR2PublicObject(
     if (csp) customMetadata.csp = csp;
     if (nosniff) customMetadata.nosniff = nosniff;
 
-    await bucket.put(r2Key, bodyBytes.buffer, {
-      httpMetadata: { contentType },
-      customMetadata,
-    });
+    await serializeR2Write(bucket, r2Key, () =>
+      bucket.put(r2Key, bodyBytes.buffer, {
+        httpMetadata: { contentType },
+        customMetadata,
+      })
+    );
     const event: R2RevalidationEvent = {
       key: r2Key,
       changed,

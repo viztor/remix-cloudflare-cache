@@ -66,7 +66,7 @@ test("cache() action middleware attaches context.cache, merges tags, clamps cach
   );
   assert.equal(
     res1.headers.get("cache-tag"),
-    "products,product:paper-01,item:suzhou"
+    "products,_rt:path:https%3A%2F%2Fexample.com:/products/paper-01,product:paper-01,item:suzhou"
   );
   assert.equal(res1.headers.get("vary"), "X-Remix-Target");
 

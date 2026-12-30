@@ -114,7 +114,10 @@ test("cached() payload-aware policies bubble TTL/tags/noStore while surviving in
         res.headers.get("cdn-cache-control"),
         "public, max-age=3600, stale-while-revalidate=86400"
       );
-      assert.equal(res.headers.get("cache-tag"), "quotes,quote:journal-coat");
+      assert.equal(
+        res.headers.get("cache-tag"),
+        "_rt:path:https%3A%2F%2Fexample.com:/p/journal-coat,quotes,quote:journal-coat"
+      );
     }
   );
   await wait.flush();
@@ -141,7 +144,10 @@ test("cached() payload-aware policies bubble TTL/tags/noStore while surviving in
         res.headers.get("cdn-cache-control"),
         "public, max-age=5, stale-while-revalidate=10"
       );
-      assert.equal(res.headers.get("cache-tag"), "quote:spot-cotton");
+      assert.equal(
+        res.headers.get("cache-tag"),
+        "_rt:path:https%3A%2F%2Fexample.com:/p/spot-cotton,quote:spot-cotton"
+      );
     }
   );
   await wait.flush();
@@ -304,7 +310,10 @@ test("cachedFetch(..., { decidePolicy }) skips degraded responses with noStore()
         res.headers.get("cdn-cache-control"),
         "public, max-age=120, stale-while-revalidate=300"
       );
-      assert.equal(res.headers.get("cache-tag"), "fx:usd");
+      assert.equal(
+        res.headers.get("cache-tag"),
+        "_rt:path:https%3A%2F%2Fexample.com:/fx-ok,fx:usd"
+      );
     }
   );
   await wait.flush();
@@ -330,7 +339,10 @@ test("cachedFetch(..., { decidePolicy }) skips degraded responses with noStore()
         res.headers.get("cdn-cache-control"),
         "public, max-age=118, stale-while-revalidate=300"
       );
-      assert.equal(res.headers.get("cache-tag"), "fx:usd");
+      assert.equal(
+        res.headers.get("cache-tag"),
+        "_rt:path:https%3A%2F%2Fexample.com:/fx-ok,fx:usd"
+      );
     }
   );
   assert.equal(calls, 2);
@@ -757,7 +769,10 @@ test("opt-in remixCache({ patchGlobalFetch: true }) caches plain fetch({ revalid
     const r1 = await runOnce();
     assert.equal(await r1.text(), "eur=0.92");
     assert.equal(r1.headers.get("cdn-cache-control"), "public, max-age=120");
-    assert.equal(r1.headers.get("cache-tag"), "fx-rates");
+    assert.equal(
+      r1.headers.get("cache-tag"),
+      "_rt:path:https%3A%2F%2Fshop.example:/pricing,fx-rates"
+    );
     await wait.flush();
 
     const r2 = await runOnce();

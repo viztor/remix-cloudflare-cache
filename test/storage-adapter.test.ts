@@ -433,7 +433,9 @@ test("a cold HEAD performs one lookup per tier and a durable backfill ages from 
   assert.equal(hit.get("x-remix-cache"), "L2-HIT");
   assert.equal(hit.get("cache-control"), "public, max-age=20");
   assert.equal(hit.has("x-rc-filled-at"), false);
-  assert.equal(r2.stats.gets, gets);
+  // L2 validation checks the tag snapshot and the per-tag marker; the payload
+  // itself still comes from the local L2 hit.
+  assert.equal(r2.stats.gets, gets + 2);
   assert.equal(renders, 2);
 });
 

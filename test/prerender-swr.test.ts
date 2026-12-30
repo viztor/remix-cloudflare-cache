@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { beforeEach, test } from "vite-plus/test";
+import { beforeEach, test, vi } from "vite-plus/test";
 
 import {
   createCloudflareRemixApp,
@@ -453,6 +453,55 @@ test("a hard purge of an asset tag prevents the first snapshot hit", async () =>
   resetTagManifest();
   assert.equal(await (await read(async () => html("live"))).text(), "live");
   await wait.flush();
+});
+
+test("an in-flight SWR R2 put cannot overwrite a newer forced render", async () => {
+  const advance = useClock();
+  const source = createMockR2Bucket();
+  const assets = createMockAssets({ "/__prerender/catalog.html": "build" });
+  const wait = createWaitUntilCollector();
+  const firstPut = createGate();
+  let putCalls = 0;
+  const bucket = {
+    ...source.bucket,
+    async put(...args: Parameters<typeof source.bucket.put>) {
+      putCalls += 1;
+      if (putCalls === 1) await firstPut.promise;
+      return source.bucket.put(...args);
+    },
+  };
+  const options: HtmlStoreOptions = {
+    assets: assets.assets,
+    bucket,
+    variantPath: "",
+    isPrerenderEligible: () => true,
+    cacheKey: "catalog",
+    storeHeaderName: "x-store",
+    prerenderStrategy: "swr",
+    prerenderedAtMs: Date.now(),
+    policyFor: () => policy,
+    tagManifest: false,
+  };
+  const read = (render: () => Promise<Response>, force = false) =>
+    runWithCacheContext(
+      { isolated: true, execCtx: wait.ctx, isOnDemandRevalidate: force },
+      () => serveHtmlWithStore(new Request(url), options, render)
+    );
+  advance(11_000);
+  assert.equal(
+    await (await read(async () => html("old-refresh"))).text(),
+    "build"
+  );
+  await vi.waitFor(() => assert.equal(putCalls, 1));
+  const forced = await read(async () => html("forced"), true);
+  assert.equal(await forced.text(), "forced");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  firstPut.resolve();
+  await wait.flush();
+  assert.equal(
+    await (await read(async () => html("unexpected"))).text(),
+    "forced"
+  );
 });
 
 test("a future R2 cachedAt is rejected instead of bypassing freshness and tags", async () => {

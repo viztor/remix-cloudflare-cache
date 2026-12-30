@@ -122,6 +122,7 @@ import {
   upstreamAge,
 } from "./http-utils.ts";
 import type { I18nRouter } from "./i18n.ts";
+import { encodeImplicitTagPath } from "./implicit-tags.ts";
 import type { L2PurgeAdapter, PurgeMode } from "./invalidation.ts";
 import {
   canonicalizePathname,
@@ -507,6 +508,10 @@ function extractCleanHeaders(headers: Headers): [string, string][] {
 }
 
 /** Matches synthetic `/__rc/<ver>/<scope>[/loc:<locale>]/<bucket>[/top:...]/~<pathname>` keys by exact canonical pathname (and optional origin). */
+function actionPathTag(origin: string, pathname: string): string {
+  return `_rt:path:${encodeURIComponent(origin)}:${encodeImplicitTagPath(pathname)}`;
+}
+
 function syntheticUrlMatchesPathname(
   syntheticUrl: string,
   targetPathname: string,
@@ -1350,10 +1355,22 @@ export function remixCache(
           });
         }
       }
+      const pathTags = targetOrigins.flatMap((origin) =>
+        paths.map((pathname) => actionPathTag(origin, pathname))
+      );
       for (const pathname of paths) {
         await revalidatePath(pathname, {
           mode: isHard ? "purge" : "invalidate",
         });
+      }
+      if (pathTags.length > 0) {
+        if (isHard && activeScope?.phase === "action") {
+          await updateTag(pathTags);
+        } else {
+          await revalidateTag(pathTags, {
+            mode: isHard ? "purge" : "invalidate",
+          });
+        }
       }
 
       // 6. Delete exact durable `CacheStorageAdapter` path keys (tags are already invalidated in O(1) via tag-manifest)
@@ -1615,7 +1632,9 @@ export function cache(policy: ActionCachePolicy = {}): ActionCacheMiddleware {
     const reqUrl = context.url ?? new URL(context.request.url);
     const pathname = reqUrl.pathname;
     const requestOrigin = reqUrl.origin;
-    const staticTags = configuredTags;
+    const staticTags = [
+      ...new Set([...configuredTags, actionPathTag(requestOrigin, pathname)]),
+    ];
 
     // Non-GET/HEAD mutations pass through untouched while exposing `context.cache` in `"action"` phase
     if (method !== "GET" && method !== "HEAD") {

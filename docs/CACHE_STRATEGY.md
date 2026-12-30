@@ -123,6 +123,8 @@ Error fallback is separate: an eligible R2 HTML response can survive a failed or
 
 Per-tag markers are authoritative; the compact snapshot reduces read fan-out. An isolate can reuse a check for 15 seconds by default. For components and scoped loaders with no R2 payload, tag checks are local by default. Explicit `tagManifest: true` opts into checking durable markers with a bound, enabled store. `false` skips marker checks. Do not use eventual purges for access revocation.
 
+`cache()` records carry an internal origin-scoped path tag so `invalidate({ paths, origins })` expires every query, named-frame, top-frame and private variant in L1, L2 and storage without crossing to another origin. R2 commits for a single key are serialized inside an isolate so an SWR refresh already inside `put()` cannot overwrite a newer blocking render.
+
 ## 6. Evidence and improvement priorities
 
 | Question | Regression test or measurement | Decision |

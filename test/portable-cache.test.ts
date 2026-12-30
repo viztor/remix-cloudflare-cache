@@ -488,7 +488,10 @@ test("collected Unicode tags survive response headers, cold PoP hits and edge pu
       );
       const wire = res.headers.get("cache-tag");
       assert.ok(wire && /^[\x21-\x7e]+$/.test(wire));
-      assert.deepEqual(parseCsvTags(wire), tags);
+      assert.deepEqual(parseCsvTags(wire), [
+        "_rt:path:https%3A%2F%2Fcatalog.example:/items",
+        ...tags,
+      ]);
       const body = await res.text();
       await wait.flush();
       return { body, wire, status: res.headers.get("x-remix-cache") };
@@ -505,7 +508,7 @@ test("collected Unicode tags survive response headers, cold PoP hits and edge pu
       },
     })
   );
-  assert.deepEqual(purged, [wire.split(",")[1]]);
+  assert.deepEqual(purged, [wire.split(",")[2]]);
   assert.deepEqual(await get(), { body: "2", wire, status: "MISS" });
 });
 

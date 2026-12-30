@@ -77,6 +77,76 @@ test("a lazy public stream is marked non-reusable before it can bail out", async
   await wait.flush();
 });
 
+test("path invalidation reaches query and top-frame variants in L2", async () => {
+  const wait = createWaitUntilCollector();
+  const cacheApi = createMockCacheApi();
+  const root = remixCache({ buildVersion: "v9", l1: false });
+  const route = cache({ ttl: 600, varyByTopFrameSrc: true });
+  let renders = 0;
+  const dispatch = (request: Request) =>
+    runWithCacheRuntime(
+      { ctx: wait.ctx, buildVersion: "v9", sharedCache: cacheApi.cache },
+      () => {
+        const context = {
+          request,
+          url: new URL(request.url),
+          method: request.method,
+        } as {
+          request: Request;
+          url: URL;
+          method: string;
+          cache?: ReturnType<typeof createCacheContext>;
+        };
+        return root(context, () => {
+          if (request.method === "POST") {
+            return context
+              .cache!.invalidate({ paths: ["/variants"], mode: "purge" })
+              .then(() => new Response(null, { status: 303 }));
+          }
+          return route(
+            context,
+            () =>
+              new Response(`render-${++renders}`, {
+                headers: { "content-type": "text/html" },
+              })
+          );
+        });
+      }
+    );
+
+  const requests = [
+    new Request("https://site.example/variants?tab=2"),
+    new Request("https://site.example/variants", {
+      headers: {
+        "x-remix-frame": "true",
+        "x-remix-target": "panel",
+        "x-remix-top-frame-src": "/home",
+      },
+    }),
+  ];
+  for (const request of requests) {
+    const response = await dispatch(request);
+    assert.equal(response.headers.get("x-remix-cache"), "MISS");
+    await response.text();
+  }
+  await wait.flush();
+  assert.equal(renders, 2);
+
+  const post = await dispatch(
+    new Request("https://site.example/variants", { method: "POST" })
+  );
+  assert.equal(post.status, 303);
+  await wait.flush();
+
+  for (const request of requests) {
+    const response = await dispatch(request);
+    assert.equal(response.headers.get("x-remix-cache"), "MISS");
+    assert.match(await response.text(), /^render-/);
+  }
+  await wait.flush();
+  assert.equal(renders, 4);
+});
+
 test("standalone clearEpoch clears the cookie and retires the active rotation", async () => {
   await runWithCacheContext(
     { isolated: true, r2: false, sharedCache: false },
