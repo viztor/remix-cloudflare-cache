@@ -7,6 +7,12 @@ status: note
 
 See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationale behind these changes.
 
+## 0.5.1
+
+### Patch Changes
+
+- 1866852: Fix cache privacy, path invalidation, frame dispatch, static file guards and release validation
+
 ## 0.5.0
 
 Stable release of the component caching, static delivery and redirect-safety work tested in the `0.5.0-rc` releases.
