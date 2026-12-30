@@ -41,6 +41,6 @@ jobs:
         uses: changesets/action/version@v2.2.0
         with:
           github-token: ${{ github.token }}
-          script: pnpm exec changeset version
+          script: pnpm exec changeset version --allow-no-changes
           commit-message: "Version Packages"
           pr-title: "Version Packages"
