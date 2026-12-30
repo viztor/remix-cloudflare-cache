@@ -65,18 +65,26 @@ test("precompileRemixAssets confines output paths and strips URL queries", async
           : null;
       },
     });
-    const unsafe = await precompileRemixAssets(
-      server([{ url: "/../escaped.js" }]),
-      { outDir, clean: false }
-    );
-    assert.equal(unsafe.failures.length, 1);
-    assert.match(unsafe.failures[0]!.reason, /unsafe path segment/);
-    assert.equal(existsSync(join(root, "escaped.js")), false);
+    for (const badUrl of [
+      "/../escaped.js",
+      "/%2e%2e/escaped.js",
+      "/assets/..%5Cescaped.js",
+      "//cdn.example/assets/app.js",
+    ]) {
+      const unsafe = await precompileRemixAssets(server([{ url: badUrl }]), {
+        outDir,
+        clean: false,
+      });
+      assert.equal(unsafe.failures.length, 1, badUrl);
+      assert.equal(existsSync(join(root, "escaped.js")), false);
+    }
 
-    await assert.rejects(
-      () => precompileRemixAssets(server([]), { outDir, basePath: "/" }),
-      /Unsafe asset basePath/
-    );
+    for (const badBase of ["/", "", "/../assets", "/assets//x", "/a?b"]) {
+      await assert.rejects(
+        () => precompileRemixAssets(server([]), { outDir, basePath: badBase }),
+        /Unsafe asset basePath/
+      );
+    }
     assert.equal(existsSync(outDir), true);
 
     const queried = await precompileRemixAssets(

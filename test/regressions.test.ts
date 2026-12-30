@@ -584,6 +584,18 @@ test("regression: prerender asset paths encode dot segments and frame targets sa
     buildPrerenderAssetPath("", "/a%20b"),
     buildPrerenderAssetPath("", "/a~20b")
   );
+  assert.notEqual(
+    buildPrerenderAssetPath("", "/a%2Fb"),
+    buildPrerenderAssetPath("", "/a~2Fb")
+  );
+  assert.equal(
+    buildPrerenderAssetPath("", "/a%7Eb"),
+    buildPrerenderAssetPath("", "/a~b")
+  );
+  assert.notEqual(
+    buildPrerenderAssetPath("", "/a%7Eb"),
+    buildPrerenderAssetPath("", "/a~7Eb")
+  );
   assert.throws(
     () => buildPrerenderAssetPath("", "/foo//bar"),
     /Unsafe prerender pathname/

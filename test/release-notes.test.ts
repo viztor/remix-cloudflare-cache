@@ -242,6 +242,24 @@ test("--check-tags rejects a downgrade through the CLI", () => {
   );
 });
 
+test("release script CLI rejects malformed tag input and missing output config", () => {
+  const root = join(import.meta.dirname, "..");
+  const script = join(root, "scripts/release-notes.mjs");
+  const malformed = spawnSync(process.execPath, [script, "--check-tags"], {
+    encoding: "utf8",
+    input: "not-json",
+  });
+  assert.notEqual(malformed.status, 0);
+  assert.match(malformed.stderr, /JSON|Unexpected token/);
+
+  const missingConfig = spawnSync(process.execPath, [script, "--github"], {
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_OUTPUT: "" },
+  });
+  assert.notEqual(missingConfig.status, 0);
+  assert.match(missingConfig.stderr, /GITHUB_OUTPUT|--output-dir/);
+});
+
 test("the checked-in package version has release notes", () => {
   const root = join(import.meta.dirname, "..");
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));

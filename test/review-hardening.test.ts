@@ -147,6 +147,95 @@ test("path invalidation reaches query and top-frame variants in L2", async () =>
   assert.equal(renders, 4);
 });
 
+test("path invalidation also expires private L2 variants", async () => {
+  const wait = createWaitUntilCollector();
+  const cacheApi = createMockCacheApi();
+  const root = remixCache({
+    buildVersion: "v9",
+    l1: false,
+    resolveUserEpoch: (request) => request.headers.get("x-user-epoch"),
+  });
+  const route = cache({ ttl: 600, scope: "private" });
+  let renders = 0;
+  const dispatch = (request: Request) =>
+    runWithCacheRuntime(
+      { ctx: wait.ctx, buildVersion: "v9", sharedCache: cacheApi.cache },
+      () => {
+        const context = {
+          request,
+          url: new URL(request.url),
+          method: request.method,
+        } as {
+          request: Request;
+          url: URL;
+          method: string;
+          cache?: ReturnType<typeof createCacheContext>;
+        };
+        return root(context, () => {
+          if (request.method === "POST") {
+            return context
+              .cache!.invalidate({ paths: ["/private-variant"], mode: "purge" })
+              .then(() => new Response(null, { status: 303 }));
+          }
+          return route(
+            context,
+            () =>
+              new Response(`private-${++renders}`, {
+                headers: { "content-type": "text/html" },
+              })
+          );
+        });
+      }
+    );
+  const get = () =>
+    dispatch(
+      new Request("https://site.example/private-variant", {
+        headers: { "x-user-epoch": "alice-epoch" },
+      })
+    );
+  const first = await get();
+  assert.equal(await first.text(), "private-1");
+  await wait.flush();
+  const hit = await get();
+  assert.equal(await hit.text(), "private-1");
+
+  const post = await dispatch(
+    new Request("https://site.example/private-variant", { method: "POST" })
+  );
+  assert.equal(post.status, 303);
+  await wait.flush();
+
+  const refreshed = await get();
+  assert.equal(await refreshed.text(), "private-2");
+  await wait.flush();
+});
+
+test("frame redirect loops fail explicitly instead of recursing forever", async () => {
+  let calls = 0;
+  const resolve = createEdgeFrameResolver({
+    parentRequest: new Request("https://site.example/page"),
+    env: {},
+    ctx: {
+      waitUntil() {},
+      exports: {
+        EdgeCache: () => ({
+          fetch: async () => {
+            calls += 1;
+            return new Response(null, {
+              status: 302,
+              headers: { location: "/loop" },
+            });
+          },
+        }),
+      },
+    } as never,
+    classifyFrame: () => ({ scope: "public" }),
+    fallbackFetch: async () => new Response("fallback"),
+  });
+  await assert.rejects(() => resolve("/loop"), /too many redirects/);
+  assert.equal(calls, 1);
+});
+
 test("standalone clearEpoch clears the cookie and retires the active rotation", async () => {
   await runWithCacheContext(
     { isolated: true, r2: false, sharedCache: false },
@@ -259,6 +348,9 @@ test("middleware keeps Vary inputs while stripping credentials and stamps repres
       "x-custom-input": "keep",
       "x-remix-frame": "true",
       "x-remix-target": "panel",
+      "if-none-match": '"etag"',
+      "if-modified-since": "Wed, 01 Jan 2025 00:00:00 GMT",
+      range: "bytes=0-99",
     },
   });
   const response = await middleware(
@@ -272,6 +364,9 @@ test("middleware keeps Vary inputs while stripping credentials and stamps repres
   assert.equal(seen.headers.get("origin"), "https://app.example");
   assert.equal(seen.headers.get("accept-language"), "fr");
   assert.equal(seen.headers.get("x-custom-input"), "keep");
+  assert.equal(seen.headers.get("if-none-match"), null);
+  assert.equal(seen.headers.get("if-modified-since"), null);
+  assert.equal(seen.headers.get("range"), null);
   assert.equal(seen.headers.get("x-remix-frame"), "true");
   assert.equal(seen.headers.get("x-remix-target"), "panel");
   assert.equal(

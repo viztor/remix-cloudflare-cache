@@ -455,6 +455,19 @@ test("a hard purge of an asset tag prevents the first snapshot hit", async () =>
   await wait.flush();
 });
 
+test("a runtime snapshot that varies on Accept-Language is not served", async () => {
+  useClock();
+  const assets = {
+    fetch: async () => html("build", { vary: "Accept-Language" }),
+  };
+  const { read, wait } = setup({ assets });
+  const response = await read(async () => html("live"), {
+    headers: { "accept-language": "fr" },
+  });
+  assert.equal(await response.text(), "live");
+  await wait.flush();
+});
+
 test("an in-flight SWR R2 put cannot overwrite a newer forced render", async () => {
   const advance = useClock();
   const source = createMockR2Bucket();
