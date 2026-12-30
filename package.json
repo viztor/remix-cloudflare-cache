@@ -14,13 +14,13 @@
     "remix-3",
     "stale-while-revalidate"
   ],
-  "homepage": "https://github.com/viztor/remix-cache#readme",
+  "homepage": "https://github.com/viztor/remix-cloudflare-cache#readme",
   "bugs": {
-    "url": "https://github.com/viztor/remix-cache/issues"
+    "url": "https://github.com/viztor/remix-cloudflare-cache/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/viztor/remix-cache.git"
+    "url": "git+https://github.com/viztor/remix-cloudflare-cache.git"
   },
   "files": [
     "dist",
