@@ -7,6 +7,12 @@ status: note
 
 See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationale behind these changes.
 
+## 0.5.2
+
+### Patch Changes
+
+- 8388d99: Fix README rendering, documentation links and integration snippet
+
 ## 0.5.1
 
 ### Patch Changes
