@@ -31,6 +31,7 @@ import { cachedLoader } from "./data-cache.ts";
 import type { CachedLoaderOptions } from "./data-cache.ts";
 import { cachedFetchWithMeta } from "./fetch-cache.ts";
 import type { CachedFetchOptions, CachedFetchResult } from "./fetch-cache.ts";
+import type { EntrypointFetcher } from "./gateway.ts";
 import type {
   CacheRuntimeConfig,
   ExecutionContextLike,
@@ -240,6 +241,21 @@ export function withCorsApiCache<TContext extends { request: Request }>(
 }
 
 // ── 3. Sibling Worker Service Binding Client ────────────────────────────────
+
+// workerd reuses cf.cacheKey when following Location, so a cached redirect can
+// hit itself indefinitely. Keep the source key on one hop only, even for
+// adapters that forward the Request without the second argument.
+export function fetchCacheEntrypoint(
+  entrypoint: EntrypointFetcher,
+  request: Request,
+  cacheKey: string
+): Response | Promise<Response> {
+  const outbound =
+    request.redirect === "manual"
+      ? request
+      : new Request(request, { redirect: "manual" });
+  return entrypoint.fetch(outbound, { cf: { cacheKey }, redirect: "manual" });
+}
 
 export type ServiceBindingLike = {
   fetch(

@@ -10,7 +10,7 @@ aliases: [Cache layer specification]
 **Choose the largest unit that every intended reader can safely reuse.** For a public catalog with a personal saved count, start with a static document and a lazy, authenticated frame. If the first response must contain the count, render a private page and reuse its public heading and per-user count separately. If only the database query is expensive, cache the query and render the markup live.
 
 > [!info] Scope
-> This is the implementation contract for the `0.5.0-rc.0` checkout. The [README](../README.md) lists entrypoints. [[CLOUDFLARE_CACHING_DEEP_DIVE]] surveys platform services, including optional services outside the default request path. [[STATIC_DELIVERY_AND_COST]] explains operation counts and pricing.
+> This is the implementation contract for `0.5.0-rc.1`. The [README](../README.md) lists entrypoints. [[CLOUDFLARE_CACHING_DEEP_DIVE]] surveys platform services, including optional services outside the default request path. [[STATIC_DELIVERY_AND_COST]] explains operation counts and pricing.
 
 ## 1. Layers: what can be reused?
 
@@ -35,6 +35,8 @@ These are alternatives and shortcuts, not a mandatory chain. A file hit cannot e
 2. **In the gateway:** protect internal snapshot URLs, run early redirects, then reject GET/HEAD misses under reserved asset directories. Classify by method, credentials, host, path and representation. `defineCacheRules` takes the first enabled method/path match. No match is private. A missing verified principal cannot select a shared personal key.
 3. **Choose the call:** app-level `edgeCache: false` wins. Otherwise rule `false` runs in place, `true` keeps the named call when available, and omission lets eligible `staticDelivery.prerenderPaths` documents run in place. The inventory is an exact set of localized public paths, shared by build and runtime. It grants no access to a protected route. `staticAssets: false` disables snapshot lookup; `r2: false` disables app-managed durable response storage.
 4. **Choose the response source:** the table below starts after any gateway/Workers Cache hit. When a binding is unavailable, skip that tier. Render live if there is no safe answer. Feed the same public variants to the renderer and the key. Strip credentials only after the routing decision.
+
+Each `cf.cacheKey` belongs to a single request URL. The gateway, middleware and frame resolver use `redirect: "manual"` for cached entrypoint calls. The gateway returns the original redirect to the client so the destination gets its own routing decision and cache key.
 
 | Route strategy | Source order on a miss | When to use it |
 | --- | --- | --- |

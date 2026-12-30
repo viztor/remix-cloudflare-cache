@@ -96,6 +96,7 @@ import {
   normalizeEpochSecrets,
   readVerifiedUserEpochOrNull,
 } from "./keying.ts";
+import { fetchCacheEntrypoint } from "./platform-interop.ts";
 import { createScopeEpochClient } from "./scope-epoch.ts";
 import type {
   ScopeEpochClient,
@@ -647,9 +648,10 @@ export function createRemixCacheMiddleware<
     }
 
     const canonicalCacheUrl = buildCanonicalCacheUrl(req);
-    const cached = await fetcher.fetch(
+    const cached = await fetchCacheEntrypoint(
+      fetcher,
       new Request(req.url, { method, headers: cleanHeaders }),
-      { cf: { cacheKey: canonicalCacheUrl } }
+      canonicalCacheUrl
     );
 
     if (isPrivateOutward) {

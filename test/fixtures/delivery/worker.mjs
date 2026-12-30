@@ -56,6 +56,9 @@ const router = site(async (req) => {
   meter.rowsRead += result.meta.rows_read;
   return result.results[0].title;
 });
+router.get("/moved", () =>
+  Response.redirect("https://site.example/guide", 308)
+);
 router.get("/frames/saved", async () => {
   if (!getVerifiedScope()) return new Response("Sign in", { status: 401 });
   return new Response(await saved(), {
@@ -77,6 +80,13 @@ const app = createCloudflareRemixApp({
   getBucket: () => bucket,
   prerenderedAtMs: Number(env.BUILT_AT),
   rules: [
+    {
+      name: "moved",
+      match: "/moved",
+      kind: "html",
+      storage: "r2",
+      edgeCache: true,
+    },
     {
       name: "saved",
       match: "/frames/saved",

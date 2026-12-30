@@ -278,6 +278,16 @@ try {
   console.info(
     "/shop: 2 direct shells; 69 session checks, 68 accepted, 3 component renders, 3 D1 rows read, 0 R2 operations, 0 cached calls"
   );
+
+  // Stripping a transient header rebuilds the request with fetch's default
+  // redirect mode. The loopback must still let the browser follow Location.
+  const beforeRedirect = await meter();
+  const moved = await get("/moved", {
+    headers: { "x-remix-top-frame-src": "/page" },
+  });
+  assert.equal(moved.status, 308);
+  assert.equal(moved.headers.get("location"), "https://site.example/guide");
+  assert.equal((await meter()).edge, beforeRedirect.edge + 1);
 } finally {
   await mf.dispose();
 }

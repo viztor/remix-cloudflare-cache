@@ -38,6 +38,7 @@ import {
   createIsolateCacheController,
   type IsolateCacheInput,
 } from "./isolate-cache.ts";
+import { fetchCacheEntrypoint } from "./platform-interop.ts";
 import {
   DEFAULT_PRERENDER_PREFIX,
   isInternalPrerenderPath,
@@ -60,7 +61,7 @@ import { canonicalizePathname, canonicalizeQuery } from "./url-match.ts";
 export type EntrypointFetcher = {
   fetch(
     request: Request,
-    init?: { cf?: { cacheKey?: string } }
+    init?: { cf?: { cacheKey?: string }; redirect?: "manual" }
   ): Promise<Response> | Response;
 };
 
@@ -538,9 +539,7 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
             : null;
         const invokeUpstream = async () =>
           entrypoint
-            ? await entrypoint.fetch(outboundReq, {
-                cf: { cacheKey: edgeCacheKey },
-              })
+            ? await fetchCacheEntrypoint(entrypoint, outboundReq, edgeCacheKey)
             : withVaryHost(
                 await options.fallbackHtml(
                   outboundReq,
@@ -636,9 +635,7 @@ export function createCloudflareRemixGateway<TEnv, TProps>(
             : null;
         const invokeUpstream = async () =>
           entrypoint
-            ? await entrypoint.fetch(outboundReq, {
-                cf: { cacheKey: edgeCacheKey },
-              })
+            ? await fetchCacheEntrypoint(entrypoint, outboundReq, edgeCacheKey)
             : withVaryHost(
                 await options.fallbackApi(
                   outboundReq,

@@ -42,6 +42,7 @@ import {
   normalizeEpochSecrets,
   readVerifiedUserEpochOrNull,
 } from "./keying.ts";
+import { fetchCacheEntrypoint } from "./platform-interop.ts";
 import type { ExecutionContextLike, VerifiedScopeIdentity } from "./types.ts";
 
 export type RemixResolveFrameContext = {
@@ -381,9 +382,11 @@ export function createEdgeFrameResolver<
         : fallback(cleanReq, verified);
     }
     const canonicalKey = buildCanonicalCacheUrl(cleanReq);
-    const cachedRes = await fetcher.fetch(cleanReq, {
-      cf: { cacheKey: canonicalKey },
-    });
+    const cachedRes = await fetchCacheEntrypoint(
+      fetcher,
+      cleanReq,
+      canonicalKey
+    );
     return returnBody(cachedRes);
   };
 }

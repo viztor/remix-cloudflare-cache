@@ -7,6 +7,14 @@ status: note
 
 See [architectural decisions](./docs/ARCHITECTURAL_DECISIONS.md) for the rationale behind these changes.
 
+## [0.5.0-rc.1]
+
+- Fixed redirect loops in cached HTML, API, middleware and frame requests. Worker entrypoints now stop at the first response instead of following `Location` with the source URL's `cf.cacheKey`. Applications can remove their manual redirect wrappers after upgrading.
+
+## [0.5.0-rc.0]
+
+- Added scoped component caching, static delivery policies and guarded prerender refreshes. See [[CACHE_STRATEGY]] for dispatch order and storage defaults.
+
 ## [0.4.0]
 
 > [!important] New package name
