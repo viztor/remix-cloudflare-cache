@@ -184,7 +184,7 @@ jobs:
           set -e
           cat "$RUNNER_TEMP/publish.log"
           if [ "$status" -ne 0 ]; then
-            if grep -Eq 'EPUBLISHCONFLICT|cannot publish over the previously published versions' "$RUNNER_TEMP/publish.log"; then
+            if grep -Eqi 'EPUBLISHCONFLICT|npm error code E(409|403)|Cannot publish over|previously staged version|previously published versions' "$RUNNER_TEMP/publish.log"; then
               echo "Version is already on npm; continuing to publish the GitHub release."
             else
               exit "$status"
